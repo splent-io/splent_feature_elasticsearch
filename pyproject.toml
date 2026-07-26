@@ -28,7 +28,7 @@ cli_version = "1.14.0"
 # Preserved across refreshes: description, category, tags, env, and
 # requires.features_manual (dependencies invisible to static analysis).
 [tool.splent.contract]
-description = "Elasticsearch infrastructure: generic ElasticsearchService (index/search) with graceful degradation"
+description = "Generic Elasticsearch infrastructure with an ElasticsearchService (index/search) that degrades gracefully"
 archetype = "service"
 
 [tool.splent.contract.provides]
