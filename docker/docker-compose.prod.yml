@@ -1,0 +1,29 @@
+services:
+
+  splent_feature_elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.18.4
+    restart: always
+    environment:
+      - discovery.type=single-node
+      # Security stays disabled because the node is only reachable inside
+      # splent_network (no host ports are published in production).
+      - xpack.security.enabled=false
+      - xpack.security.transport.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - splent_network
+
+volumes:
+  elasticsearch_data:
+
+networks:
+  splent_network:
+    external: true

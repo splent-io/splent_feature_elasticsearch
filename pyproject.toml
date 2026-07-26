@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=80.3.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "splent_feature_elasticsearch"
+version = "0.0.1"
+readme = "README.md"
+requires-python = ">=3.13"
+
+dependencies = [
+    "elasticsearch>=8,<9",
+]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+exclude = ["*.tests", "*.tests.*"]
+
+[tool.splent]
+cli_version = "1.14.0"
+
+# ── Feature Contract (auto-generated) ────────────────────────────────────────
+# Do not edit manually — re-run `splent feature:contract --write` to refresh.
+# Preserved across refreshes: description, category, tags, env, and
+# requires.features_manual (dependencies invisible to static analysis).
+[tool.splent.contract]
+description = "Elasticsearch infrastructure: generic ElasticsearchService (index/search) with graceful degradation"
+archetype = "service"
+
+[tool.splent.contract.provides]
+routes     = []
+blueprints = []
+models     = []
+commands   = ["status"]
+hooks      = []
+services   = ["ElasticsearchService"]
+signals    = []
+translations = []
+docker     = ["docker-compose.dev.yml", "docker-compose.prod.yml"]
+
+[tool.splent.contract.requires]
+features = []
+env_vars = ["ELASTICSEARCH_ENABLED", "ELASTICSEARCH_URL"]
+signals  = []
+
+[tool.splent.contract.extensible]
+services  = ["ElasticsearchService"]
+templates = []
+models    = []
+hooks     = []
+routes    = false
+
+[tool.splent.contract.docker]
+services   = ["splent_feature_elasticsearch"]
+ports      = ["${ELASTICSEARCH_HOST_PORT}:9200"]
+volumes    = ["elasticsearch_data"]
+networks   = ["splent_network"]
+build      = false
+healthcheck = true
+
+[tool.splent.contract.docker.depends_on]
+services = []
