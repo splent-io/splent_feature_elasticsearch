@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splent_feature_elasticsearch"
-version = "0.0.1"
+version = "0.1.0"
 readme = "README.md"
 requires-python = ">=3.13"
 
@@ -25,8 +25,10 @@ cli_version = "1.14.0"
 
 # ── Feature Contract (auto-generated) ────────────────────────────────────────
 # Do not edit manually — re-run `splent feature:contract --write` to refresh.
-# Preserved across refreshes: description, category, tags, env, and
-# requires.features_manual (dependencies invisible to static analysis).
+# Preserved across refreshes: description, category, tags, env,
+# requires.features_manual (dependencies invisible to static analysis)
+# and provides.routes_manual (routes built from configuration at
+# registration time, which have no literal path to find in source).
 [tool.splent.contract]
 description = "Generic Elasticsearch infrastructure with an ElasticsearchService (index/search) that degrades gracefully"
 archetype = "service"
@@ -44,7 +46,7 @@ docker     = ["docker-compose.dev.yml", "docker-compose.prod.yml"]
 
 [tool.splent.contract.requires]
 features = []
-env_vars = ["ELASTICSEARCH_ENABLED", "ELASTICSEARCH_INDEX_PREFIX", "ELASTICSEARCH_URL"]
+env_vars = ["ELASTICSEARCH_ENABLED", "ELASTICSEARCH_INDEX_PREFIX", "SPLENT_APP"]
 signals  = []
 
 [tool.splent.contract.extensible]
