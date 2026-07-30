@@ -5,6 +5,11 @@ The Elasticsearch client is mocked at the boundary (services._build_client),
 so no test ever opens a network connection. Exception classes are the real
 ones from the ``elasticsearch`` package so the except clauses in the service
 are exercised for real.
+
+Index names are asserted as they go on the wire, prefix included, because the
+prefix is what keeps two products that share a node out of each other's
+documents. With no ELASTICSEARCH_INDEX_PREFIX set the service falls back to
+"splent", so a plain "posts" reaches the node as "splent_posts".
 """
 
 from types import SimpleNamespace
@@ -13,10 +18,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 from elasticsearch import BadRequestError
 from elasticsearch import ConnectionError as ESConnectionError
-from elasticsearch import ConnectionTimeout, NotFoundError
+from elasticsearch import ConnectionTimeout, NotFoundError, SerializationError
 
 from splent_io.splent_feature_elasticsearch import services
 from splent_io.splent_feature_elasticsearch.services import (
+    ElasticsearchError,
+    ElasticsearchRequestError,
     ElasticsearchService,
     ElasticsearchUnavailable,
 )
@@ -36,11 +43,47 @@ def _already_exists() -> BadRequestError:
     )
 
 
+def _bad_request(message: str = "parsing_exception") -> BadRequestError:
+    """A 400 the node returns for a request it will not run."""
+    return BadRequestError(
+        message=message,
+        meta=SimpleNamespace(status=400),
+        body={"error": {"type": "parsing_exception", "reason": "unknown field"}},
+    )
+
+
+def _bulk_response(items, errors=False) -> dict:
+    return {"took": 3, "errors": errors, "items": items}
+
+
+def _bulk_ok(doc_id) -> dict:
+    return {"index": {"_id": str(doc_id), "status": 201}}
+
+
+def _bulk_failed(doc_id, reason="field [title] is malformed") -> dict:
+    return {
+        "index": {
+            "_id": str(doc_id),
+            "status": 400,
+            "error": {"type": "mapper_parsing_exception", "reason": reason},
+        }
+    }
+
+
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    """Isolate every test from the host environment and the client cache."""
+    """Isolate every test from the host environment and the client cache.
+
+    The prefix is set rather than cleared. There is no default any more:
+    with neither a prefix nor a product name the service refuses to name an
+    index at all, so a test that left both unset would be testing the
+    refusal by accident. SPLENT_APP is cleared for the same reason, since
+    the environment these run in has one.
+    """
     monkeypatch.delenv("ELASTICSEARCH_URL", raising=False)
     monkeypatch.delenv("ELASTICSEARCH_ENABLED", raising=False)
+    monkeypatch.delenv("SPLENT_APP", raising=False)
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "splent")
     services.reset_client_cache()
     yield
     services.reset_client_cache()
@@ -79,6 +122,98 @@ def test_enabled_by_default(service):
 def test_enabled_parses_falsy_strings(monkeypatch, service, raw):
     monkeypatch.setenv("ELASTICSEARCH_ENABLED", raw)
     assert service.enabled is False
+
+
+# ── Index namespacing ────────────────────────────────────────────────────
+
+
+def test_index_prefix_defaults_when_unset(service):
+    assert service.index_prefix == "splent"
+
+
+def test_index_prefix_from_environment(monkeypatch, service):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
+    assert service.index_prefix == "innosoft_app"
+
+
+def test_index_prefix_ignores_unresolved_product_placeholder(monkeypatch, service):
+    """A .env no product ever merged falls back to the product, not to a
+    name every misconfigured product would share."""
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "__PRODUCT__")
+    monkeypatch.setenv("SPLENT_APP", "egc_wiki")
+    assert service.index_prefix == "egc_wiki"
+    assert service.index_name("posts") == "egc_wiki_posts"
+
+
+def test_index_prefix_ignores_empty_value(monkeypatch, service):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "   ")
+    monkeypatch.setenv("SPLENT_APP", "egc_wiki")
+    assert service.index_prefix == "egc_wiki"
+
+
+def test_index_prefix_is_lowercased(monkeypatch, service):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "InnoSoft_App")
+    assert service.index_name("posts") == "innosoft_app_posts"
+
+
+def test_index_name_applies_the_prefix(monkeypatch, service):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "diversolab_app")
+    assert service.index_name("courses") == "diversolab_app_courses"
+
+
+def test_index_name_applies_the_prefix_only_once(monkeypatch, service):
+    """Round-tripping a real name back through the service must be a no-op."""
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "diversolab_app")
+    real = service.index_name("courses")
+    assert service.index_name(real) == real
+
+
+def test_two_products_do_not_share_an_index(monkeypatch):
+    """The whole point: one node, one volume, two products, no overlap."""
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
+    innosoft = ElasticsearchService().index_name("pages")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "diversolab_app")
+    diversolab = ElasticsearchService().index_name("pages")
+
+    assert innosoft == "innosoft_app_pages"
+    assert diversolab == "diversolab_app_pages"
+    assert innosoft != diversolab
+
+
+def test_operations_use_the_prefixed_index(monkeypatch, client, service):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
+    client.indices.exists.return_value = False
+    client.search.return_value = {"hits": {"hits": [], "total": 0}}
+
+    service.ensure_index("pages")
+    service.index_document("pages", "1", {"title": "Hello"})
+    service.refresh_index("pages")
+    service.delete_document("pages", "1")
+    service.search("pages", {"query": {"match_all": {}}})
+    service.delete_index("pages")
+
+    real = "innosoft_app_pages"
+    client.indices.create.assert_called_once_with(index=real)
+    client.index.assert_called_once_with(
+        index=real, id="1", document={"title": "Hello"}
+    )
+    client.indices.refresh.assert_called_once_with(index=real)
+    client.delete.assert_called_once_with(index=real, id="1")
+    client.search.assert_called_once_with(index=real, body={"query": {"match_all": {}}})
+    client.indices.delete.assert_called_once_with(index=real)
+
+
+def test_operations_do_not_prefix_an_already_prefixed_name(
+    monkeypatch, client, service
+):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
+    client.search.return_value = {"hits": {"hits": [], "total": 0}}
+
+    service.search(service.index_name("pages"), {"query": {"match_all": {}}})
+
+    client.search.assert_called_once_with(
+        index="innosoft_app_pages", body={"query": {"match_all": {}}}
+    )
 
 
 # ── available() — never raises ───────────────────────────────────────────
@@ -129,6 +264,58 @@ def test_operations_raise_unavailable_when_disabled(monkeypatch, service):
         service.ensure_index("posts")
     with pytest.raises(ElasticsearchUnavailable):
         service.search("posts", {"query": {"match_all": {}}})
+    with pytest.raises(ElasticsearchUnavailable):
+        service.bulk_index("posts", [{"id": "1", "body": {}}])
+
+
+# ── Typed errors ─────────────────────────────────────────────────────────
+
+
+def test_both_failures_share_one_base_class():
+    """Consumers catch ElasticsearchError once and are covered."""
+    assert issubclass(ElasticsearchUnavailable, ElasticsearchError)
+    assert issubclass(ElasticsearchRequestError, ElasticsearchError)
+    assert not issubclass(ElasticsearchRequestError, ElasticsearchUnavailable)
+
+
+def test_rejected_search_raises_request_error_not_unavailable(client, service):
+    """A malformed query is a bug to fix, not a node to fall back from."""
+    client.search.side_effect = _bad_request()
+
+    with pytest.raises(ElasticsearchRequestError) as excinfo:
+        service.search("posts", {"query": {"nonsense": {}}})
+
+    assert not isinstance(excinfo.value, ElasticsearchUnavailable)
+    assert "rejected" in str(excinfo.value)
+
+
+def test_rejected_search_is_caught_as_elasticsearch_error(client, service):
+    client.search.side_effect = _bad_request()
+    with pytest.raises(ElasticsearchError):
+        service.search("posts", {"query": {"nonsense": {}}})
+
+
+def test_rejected_index_creation_raises_request_error(client, service):
+    client.indices.exists.return_value = False
+    client.indices.create.side_effect = _bad_request("mapper_parsing_exception")
+
+    with pytest.raises(ElasticsearchRequestError):
+        service.ensure_index("posts", mappings={"properties": {"title": "nope"}})
+
+
+def test_rejected_document_raises_request_error(client, service):
+    client.index.side_effect = _bad_request("strict_dynamic_mapping_exception")
+
+    with pytest.raises(ElasticsearchRequestError):
+        service.index_document("posts", "42", {"unmapped": "value"})
+
+
+def test_unserializable_body_raises_request_error(client, service):
+    """SerializationError is a transport error by inheritance only."""
+    client.index.side_effect = SerializationError("cannot serialize")
+
+    with pytest.raises(ElasticsearchRequestError):
+        service.index_document("posts", "42", {"title": object()})
 
 
 # ── ensure_index ─────────────────────────────────────────────────────────
@@ -141,7 +328,9 @@ def test_ensure_index_creates_when_missing(client, service):
     created = service.ensure_index("posts", mappings=mappings)
 
     assert created is True
-    client.indices.create.assert_called_once_with(index="posts", mappings=mappings)
+    client.indices.create.assert_called_once_with(
+        index="splent_posts", mappings=mappings
+    )
 
 
 def test_ensure_index_is_idempotent(client, service):
@@ -170,7 +359,7 @@ def test_ensure_index_raises_unavailable_on_connection_error(client, service):
 
 def test_refresh_index_calls_indices_refresh(client, service):
     service.refresh_index("posts")
-    client.indices.refresh.assert_called_once_with(index="posts")
+    client.indices.refresh.assert_called_once_with(index="splent_posts")
 
 
 def test_refresh_index_raises_unavailable_on_connection_error(client, service):
@@ -194,7 +383,9 @@ def test_index_document_passes_arguments_through(client, service):
     result = service.index_document("posts", "42", {"title": "Hello"})
 
     assert result == {"result": "created"}
-    client.index.assert_called_once_with(index="posts", id="42", document={"title": "Hello"})
+    client.index.assert_called_once_with(
+        index="splent_posts", id="42", document={"title": "Hello"}
+    )
 
 
 def test_index_document_raises_unavailable_on_connection_error(client, service):
@@ -206,7 +397,7 @@ def test_index_document_raises_unavailable_on_connection_error(client, service):
 
 def test_delete_document_returns_true_on_delete(client, service):
     assert service.delete_document("posts", "42") is True
-    client.delete.assert_called_once_with(index="posts", id="42")
+    client.delete.assert_called_once_with(index="splent_posts", id="42")
 
 
 def test_delete_document_tolerates_missing_document(client, service):
@@ -218,6 +409,150 @@ def test_delete_document_raises_unavailable_on_connection_error(client, service)
     client.delete.side_effect = ConnectionTimeout("timed out")
     with pytest.raises(ElasticsearchUnavailable):
         service.delete_document("posts", "42")
+
+
+# ── bulk_index ───────────────────────────────────────────────────────────
+
+
+def test_bulk_index_sends_one_request_per_batch(client, service):
+    """Five documents in batches of two are three requests, not five."""
+    client.bulk.side_effect = [
+        _bulk_response([_bulk_ok(0), _bulk_ok(1)]),
+        _bulk_response([_bulk_ok(2), _bulk_ok(3)]),
+        _bulk_response([_bulk_ok(4)]),
+    ]
+    documents = [{"id": str(i), "body": {"title": f"Page {i}"}} for i in range(5)]
+
+    report = service.bulk_index("pages", documents, batch_size=2)
+
+    assert client.bulk.call_count == 3
+    assert report["indexed"] == 5
+    assert report["failed"] == 0
+    assert report["errors"] == []
+
+
+def test_bulk_index_builds_action_and_document_pairs(client, service):
+    client.bulk.return_value = _bulk_response([_bulk_ok("a"), _bulk_ok("b")])
+    documents = [
+        {"id": "a", "body": {"title": "Alpha"}},
+        {"id": "b", "body": {"title": "Beta"}},
+    ]
+
+    service.bulk_index("pages", documents)
+
+    client.bulk.assert_called_once_with(
+        index="splent_pages",
+        operations=[
+            {"index": {"_id": "a"}},
+            {"title": "Alpha"},
+            {"index": {"_id": "b"}},
+            {"title": "Beta"},
+        ],
+    )
+
+
+def test_bulk_index_uses_the_prefixed_index(monkeypatch, client, service):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "egc_wiki")
+    client.bulk.return_value = _bulk_response([_bulk_ok("a")])
+
+    service.bulk_index("pages", [{"id": "a", "body": {}}])
+
+    assert client.bulk.call_args.kwargs["index"] == "egc_wiki_pages"
+
+
+def test_bulk_index_reports_partial_failure(client, service):
+    client.bulk.return_value = _bulk_response(
+        [_bulk_ok("a"), _bulk_failed("b", "field [title] is malformed"), _bulk_ok("c")],
+        errors=True,
+    )
+    documents = [{"id": key, "body": {"title": key}} for key in ("a", "b", "c")]
+
+    report = service.bulk_index("pages", documents)
+
+    assert report["indexed"] == 2
+    assert report["failed"] == 1
+    assert report["errors"] == [{"id": "b", "error": "field [title] is malformed"}]
+
+
+def test_bulk_index_keeps_going_after_a_failing_batch(client, service):
+    client.bulk.side_effect = [
+        _bulk_response([_bulk_failed("a")], errors=True),
+        _bulk_response([_bulk_ok("b")]),
+    ]
+    documents = [{"id": "a", "body": {}}, {"id": "b", "body": {}}]
+
+    report = service.bulk_index("pages", documents, batch_size=1)
+
+    assert report["indexed"] == 1
+    assert report["failed"] == 1
+
+
+def test_bulk_index_caps_the_reported_errors_but_not_the_count(client, service):
+    count = services.MAX_REPORTED_BULK_FAILURES + 5
+    client.bulk.return_value = _bulk_response(
+        [_bulk_failed(i) for i in range(count)], errors=True
+    )
+    documents = [{"id": str(i), "body": {}} for i in range(count)]
+
+    report = service.bulk_index("pages", documents)
+
+    assert report["failed"] == count
+    assert len(report["errors"]) == services.MAX_REPORTED_BULK_FAILURES
+
+
+def test_bulk_index_reports_a_document_without_an_id(client, service):
+    client.bulk.return_value = _bulk_response([_bulk_ok("a")])
+    documents = [{"id": "a", "body": {}}, {"body": {"title": "orphan"}}]
+
+    report = service.bulk_index("pages", documents)
+
+    assert report["indexed"] == 1
+    assert report["failed"] == 1
+    assert report["errors"] == [{"id": None, "error": "document has no id"}]
+
+
+def test_bulk_index_sends_nothing_for_an_empty_iterable(client, service):
+    report = service.bulk_index("pages", [])
+
+    client.bulk.assert_not_called()
+    assert report == {"indexed": 0, "failed": 0, "errors": []}
+
+
+def test_bulk_index_consumes_a_generator_lazily(client, service):
+    """A full reindex streams out of a query instead of being materialised."""
+    produced = []
+    produced_when_sent = []
+
+    def documents():
+        for i in range(3):
+            produced.append(i)
+            yield {"id": str(i), "body": {}}
+
+    def send(**kwargs):
+        produced_when_sent.append(len(produced))
+        return _bulk_response([_bulk_ok(0)])
+
+    client.bulk.side_effect = send
+
+    report = service.bulk_index("pages", documents(), batch_size=1)
+
+    # One document read per request. A materialised iterable would show 3, 3, 3.
+    assert produced_when_sent == [1, 2, 3]
+    assert report["indexed"] == 3
+
+
+def test_bulk_index_raises_unavailable_on_connection_error(client, service):
+    client.bulk.side_effect = ESConnectionError("connection refused")
+
+    with pytest.raises(ElasticsearchUnavailable):
+        service.bulk_index("pages", [{"id": "a", "body": {}}])
+
+
+def test_bulk_index_raises_request_error_when_rejected(client, service):
+    client.bulk.side_effect = _bad_request("illegal_argument_exception")
+
+    with pytest.raises(ElasticsearchRequestError):
+        service.bulk_index("pages", [{"id": "a", "body": {}}])
 
 
 # ── search ───────────────────────────────────────────────────────────────
@@ -232,7 +567,7 @@ def test_search_propagates_query_and_parses_hits(client, service):
 
     result = service.search("posts", query)
 
-    client.search.assert_called_once_with(index="posts", body=query)
+    client.search.assert_called_once_with(index="splent_posts", body=query)
     assert result == {"hits": [hit], "total": 7}
 
 
@@ -257,7 +592,7 @@ def test_search_raises_unavailable_on_connection_error(client, service):
 
 def test_delete_index_returns_true_on_delete(client, service):
     assert service.delete_index("posts") is True
-    client.indices.delete.assert_called_once_with(index="posts")
+    client.indices.delete.assert_called_once_with(index="splent_posts")
 
 
 def test_delete_index_tolerates_missing_index(client, service):
@@ -276,6 +611,7 @@ def test_health_reports_disabled_without_network(monkeypatch, service):
     assert info == {
         "url": "http://localhost:9200",
         "enabled": False,
+        "index_prefix": "splent",
         "available": False,
     }
 
@@ -285,3 +621,66 @@ def test_health_reports_available(client, service):
     info = service.health()
     assert info["enabled"] is True
     assert info["available"] is True
+
+
+def test_health_reports_the_index_namespace(monkeypatch, client, service):
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "egc_wiki")
+    client.ping.return_value = True
+    assert service.health()["index_prefix"] == "egc_wiki"
+
+
+# ── Two products must never land in one namespace ────────────────────────
+#
+# In development the CLI starts each feature as its own compose project,
+# named after the feature and not after the product, so every product in a
+# workspace shares one node. The prefix is the only thing keeping them
+# apart, and the way it is resolved when nobody set it is therefore a
+# safety property, not a convenience.
+
+
+def test_the_product_name_is_the_prefix_when_nothing_set_one(monkeypatch, client):
+    monkeypatch.delenv("ELASTICSEARCH_INDEX_PREFIX", raising=False)
+    monkeypatch.setenv("SPLENT_APP", "egc_wiki")
+
+    services.ElasticsearchService().index_document("pages", "1", {"title": "x"})
+
+    client.index.assert_called_once_with(
+        index="egc_wiki_pages", id="1", document={"title": "x"}
+    )
+
+
+def test_an_unresolved_placeholder_is_treated_as_unset(monkeypatch, client):
+    """__PRODUCT__ survives when no product ever merged this feature's env."""
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "__PRODUCT__")
+    monkeypatch.setenv("SPLENT_APP", "isia_wiki")
+
+    assert services.ElasticsearchService().index_name("pages") == "isia_wiki_pages"
+
+
+def test_with_no_prefix_and_no_product_it_refuses(monkeypatch):
+    """It fails closed. A shared literal here would be a default that every
+    misconfigured product agrees on, which is the collision itself."""
+    monkeypatch.delenv("ELASTICSEARCH_INDEX_PREFIX", raising=False)
+    monkeypatch.delenv("SPLENT_APP", raising=False)
+
+    with pytest.raises(services.ElasticsearchRequestError) as raised:
+        services.ElasticsearchService().index_name("pages")
+
+    assert "ELASTICSEARCH_INDEX_PREFIX" in str(raised.value)
+
+
+def test_refreshing_a_missing_index_is_not_an_error(client, service):
+    """Deleting a missing index is tolerated and refreshing one was not,
+    which put a 404 in front of anyone building an index for the first
+    time and made a working reindex read like a broken one."""
+    from elasticsearch import NotFoundError
+
+    client.indices.refresh.side_effect = NotFoundError(
+        "no such index", meta=MagicMock(status=404), body={}
+    )
+
+    assert service.refresh_index("pages") is False
+
+
+def test_refreshing_an_index_that_is_there_reports_it(client, service):
+    assert service.refresh_index("pages") is True

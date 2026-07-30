@@ -10,41 +10,98 @@ query; this service only provides the transport:
         es.ensure_index("posts", mappings={...})
         es.index_document("posts", post.id, {"title": post.title})
 
-Degradation is explicit (soft-dependency pattern): ``available()`` never
-raises — it returns False when Elasticsearch is disabled or unreachable — and
-every other operation raises :class:`ElasticsearchUnavailable` on connection
-failure so consumers can catch one clear exception and fall back (e.g. to a
-SQL LIKE search).
+One node, many products
+-----------------------
+In development the CLI starts each feature as its own compose project, named
+after the feature reference with no product name in it, so every product in
+the workspace talks to the same Elasticsearch container and writes into the
+same data volume. Index names are a flat, node-wide namespace, which means
+two products that both index "pages" would overwrite each other's documents
+and answer searches with each other's material. Every index name given to
+this service is therefore prefixed with ELASTICSEARCH_INDEX_PREFIX, which the
+product's .env resolves to the product name, so "pages" becomes
+"innosoft_app_pages" over here and "diversolab_app_pages" over there. Callers
+keep passing their own short names; ``index_name()`` tells them the real one
+when they need to see it.
 
-Configuration (see config.py): ELASTICSEARCH_URL, ELASTICSEARCH_ENABLED.
-Both are read from app.config when a Flask app context is active, falling
-back to the environment so the service also works in plain scripts and tests.
+An index is a cache and never an authority on who may read what. This service
+stores and returns whatever documents it is given, and the feature that owns
+the material decides at request time whether a particular reader may see a
+particular hit.
+
+Failure modes
+-------------
+Elasticsearch is a soft dependency, so failures are typed rather than raw:
+``available()`` never raises, and every other method raises
+:class:`ElasticsearchError`, either :class:`ElasticsearchUnavailable` when the
+node could not be reached or :class:`ElasticsearchRequestError` when the node
+answered and refused the request. Nothing from the underlying client escapes.
+
+Configuration (see config.py): ELASTICSEARCH_URL, ELASTICSEARCH_ENABLED,
+ELASTICSEARCH_INDEX_PREFIX. All are read from app.config when a Flask app
+context is active, falling back to the environment so the service also works
+in plain scripts and tests.
 """
 
 import logging
 import os
+from contextlib import contextmanager
+from itertools import batched
 
 from flask import current_app, has_app_context
 
 logger = logging.getLogger(__name__)
 
 # Client-wide request timeout (seconds). Deliberately short so an absent
-# Elasticsearch fails fast instead of hanging requests; bulk/long operations
-# are out of scope for this generic service.
+# Elasticsearch fails fast instead of hanging requests.
 REQUEST_TIMEOUT = 5
 
 DEFAULT_URL = "http://localhost:9200"
 
+# Namespace used when ELASTICSEARCH_INDEX_PREFIX is unset, which happens in
+# bare scripts and tests but not in a product: product:env resolves the
+# __PRODUCT__ placeholder shipped in this feature's .env into the product name.
+# Documents per _bulk request. Elastic's own advice is to keep a bulk body in
+# the low megabytes, and a few hundred small documents sit well inside that
+# while turning a ten thousand page reindex into twenty requests.
+DEFAULT_BULK_BATCH_SIZE = 500
 
-class ElasticsearchUnavailable(RuntimeError):
-    """Raised when an operation needs Elasticsearch but it cannot be reached.
+# How many per-document failures a bulk report carries back. A reindex against
+# a broken mapping fails on every single document, and handing ten thousand
+# error strings to a CLI command helps nobody; the counts stay exact.
+MAX_REPORTED_BULK_FAILURES = 20
 
-    Consumers treat Elasticsearch as a soft dependency::
+
+class ElasticsearchError(RuntimeError):
+    """Base class for every failure this service reports.
+
+    Public methods let nothing from the underlying client escape, so a caller
+    that treats Elasticsearch as a soft dependency can catch this one class
+    and be sure it has caught everything. Which subclass arrives says whether
+    falling back is the right answer or whether there is a bug to fix.
+    """
+
+
+class ElasticsearchUnavailable(ElasticsearchError):
+    """The node could not be reached, or the feature is switched off.
+
+    Nothing is wrong with the request, so consumers degrade and carry on::
 
         try:
             results = es.search("posts", query)
         except ElasticsearchUnavailable:
             results = fallback_search(query)
+    """
+
+
+class ElasticsearchRequestError(ElasticsearchError):
+    """The node answered, refusing the request.
+
+    A malformed query body, a field the mapping will not accept, a missing
+    permission. These used to travel up as raw client exceptions, so a caller
+    that had carefully handled the unreachable case still returned a 500 the
+    first time somebody mistyped a query. Retrying will not help and a silent
+    fallback would hide the defect, so consumers normally let this surface.
     """
 
 
@@ -64,6 +121,18 @@ def _build_client(url: str):
 def reset_client_cache() -> None:
     """Drop cached clients (used by tests and after config changes)."""
     _clients.clear()
+
+
+def _describe_bulk_error(error) -> str:
+    """The one useful line out of a per-item _bulk error object.
+
+    Elasticsearch reports item failures as a nested object whose ``reason``
+    already reads as a sentence, so that is what a log line or a CLI report
+    wants; the type is the fallback for the rare error without one.
+    """
+    if not isinstance(error, dict):
+        return str(error)
+    return error.get("reason") or error.get("type") or "unknown error"
 
 
 class ElasticsearchService:
@@ -87,6 +156,57 @@ class ElasticsearchService:
             return value.strip().lower() in ("1", "true", "yes", "on")
         return bool(value)
 
+    @property
+    def index_prefix(self) -> str:
+        """The namespace this product's indices live under on the node.
+
+        Every product on a node shares one flat namespace, and in
+        development they really do share a node: the CLI starts each feature
+        as its own compose project named after the feature, with no product
+        in the name, so one Elasticsearch serves every product in the
+        workspace. Two products that landed on the same prefix would write
+        into each other's indices, and a reindex by either would delete the
+        other's.
+
+        So an unset prefix, or one still holding the unresolved __PRODUCT__
+        placeholder because no product ever merged this feature's .env,
+        falls back to the name of the product that is running, which is
+        exactly the namespace wanted and is always known inside a product.
+        It does NOT fall back to a shared constant: sharing is the failure
+        being prevented, and a default that every misconfigured product
+        agrees on fails in the direction that hurts.
+        """
+        value = str(self._cfg("ELASTICSEARCH_INDEX_PREFIX", "")).strip()
+        if not value or "__PRODUCT__" in value:
+            value = str(os.getenv("SPLENT_APP", "")).strip()
+        if not value:
+            raise ElasticsearchRequestError(
+                "No index prefix and no SPLENT_APP, so there is no way to tell "
+                "this product's indices from another product's on the same "
+                "node. Set ELASTICSEARCH_INDEX_PREFIX."
+            )
+        # Elasticsearch rejects an index name containing an uppercase letter,
+        # and product names are free to carry one.
+        return value.lower()
+
+    def index_name(self, name: str) -> str:
+        """The real index name behind a caller's logical one.
+
+        Callers work in short names ("pages") and this service puts them in
+        the product's namespace. Use this when the real name has to be shown,
+        logged, or handed to something that talks to the node directly.
+
+        Prefixing a name that already carries the prefix is a no-op, so a
+        caller that reads a name back out of here and passes it to search()
+        still queries its own index rather than an empty
+        "prefix_prefix_pages" that would quietly return no results.
+        """
+        prefix = self.index_prefix
+        name = str(name)
+        if name == prefix or name.startswith(f"{prefix}_"):
+            return name
+        return f"{prefix}_{name}"
+
     # ── Client ───────────────────────────────────────────────────────────
 
     def _client(self):
@@ -102,17 +222,58 @@ class ElasticsearchService:
             _clients[url] = client
         return client
 
+    # ── Error translation ────────────────────────────────────────────────
+
     @staticmethod
-    def _connection_errors() -> tuple:
+    def _rejection_errors() -> tuple:
+        """Client exceptions meaning the request itself was not acceptable.
+
+        SerializationError is a TransportError by inheritance, but it is
+        raised over a body this caller built rather than over a network that
+        went away, so it belongs with the rejections. That is also why this
+        tuple has to be tried before the transport one.
+        """
+        from elasticsearch import ApiError, SerializationError
+
+        return (ApiError, SerializationError)
+
+    @staticmethod
+    def _transport_errors() -> tuple:
+        """Client exceptions meaning the request never reached an answer.
+
+        The two named ones are what a stopped container produces and what
+        consumers see day to day; TransportError covers the rest of the family
+        (TLS handshake, node sniffing) so nothing raw escapes.
+        """
         from elasticsearch import ConnectionError as ESConnectionError
-        from elasticsearch import ConnectionTimeout
+        from elasticsearch import ConnectionTimeout, TransportError
 
-        return (ESConnectionError, ConnectionTimeout)
+        return (ESConnectionError, ConnectionTimeout, TransportError)
 
-    def _unavailable(self, exc: Exception) -> "ElasticsearchUnavailable":
+    def _unavailable(self, exc: Exception) -> ElasticsearchUnavailable:
         message = f"Elasticsearch at {self.url} is unreachable: {exc}"
         logger.warning(message)
         return ElasticsearchUnavailable(message)
+
+    def _rejected(self, exc: Exception) -> ElasticsearchRequestError:
+        message = f"Elasticsearch at {self.url} rejected the request: {exc}"
+        logger.warning(message)
+        return ElasticsearchRequestError(message)
+
+    @contextmanager
+    def _translated_errors(self):
+        """Run a client call and report its failure as one of our two kinds.
+
+        Every public method wraps its call in this, which is what makes the
+        promise in the module docstring true: catching ElasticsearchError
+        catches everything this service can do to a caller.
+        """
+        try:
+            yield
+        except self._rejection_errors() as exc:
+            raise self._rejected(exc) from exc
+        except self._transport_errors() as exc:
+            raise self._unavailable(exc) from exc
 
     # ── Public API ───────────────────────────────────────────────────────
 
@@ -134,69 +295,150 @@ class ElasticsearchService:
         from elasticsearch import BadRequestError
 
         client = self._client()
-        try:
-            if client.indices.exists(index=name):
-                return False
-            kwargs = {}
-            if mappings:
-                kwargs["mappings"] = mappings
-            client.indices.create(index=name, **kwargs)
-            return True
-        except BadRequestError as exc:
-            # Two workers racing to create the same index: the loser sees
-            # resource_already_exists_exception — still a success for us.
-            if "resource_already_exists_exception" in str(exc.message):
-                return False
-            raise
-        except self._connection_errors() as exc:
-            raise self._unavailable(exc) from exc
+        index = self.index_name(name)
+        with self._translated_errors():
+            try:
+                if client.indices.exists(index=index):
+                    return False
+                kwargs = {}
+                if mappings:
+                    kwargs["mappings"] = mappings
+                client.indices.create(index=index, **kwargs)
+                return True
+            except BadRequestError as exc:
+                # Two workers racing to create the same index. The loser sees
+                # resource_already_exists_exception, still a success for us.
+                if "resource_already_exists_exception" in str(exc.message):
+                    return False
+                raise
 
     def index_document(self, index: str, id: str, body: dict) -> dict:
         """Index (create or overwrite) a document. Returns the ES response."""
         client = self._client()
-        try:
-            return client.index(index=index, id=id, document=body)
-        except self._connection_errors() as exc:
-            raise self._unavailable(exc) from exc
+        with self._translated_errors():
+            return client.index(index=self.index_name(index), id=id, document=body)
 
-    def refresh_index(self, name: str) -> None:
+    def bulk_index(
+        self,
+        index: str,
+        documents,
+        batch_size: int = DEFAULT_BULK_BATCH_SIZE,
+    ) -> dict:
+        """Index many documents in as few requests as possible.
+
+        ``documents`` is any iterable of ``{"id": ..., "body": {...}}`` and is
+        consumed lazily, so a full reindex can stream out of a query without
+        ever holding the whole corpus in memory. Reindexing a wiki is
+        thousands of documents, and one HTTP round trip each turns a
+        maintenance command into something nobody runs.
+
+        Returns ``{"indexed": int, "failed": int, "errors": [...]}``. A
+        document the node refuses does not abort the run: ten thousand pages
+        that trip over one bad field should still leave 9999 searchable, and
+        the caller gets exact counts plus a capped sample of reasons to log.
+        Only a failure of the request itself raises.
+        """
+        client = self._client()
+        real_index = self.index_name(index)
+
+        indexed = 0
+        failed = 0
+        errors: list[dict] = []
+
+        def record_failure(doc_id, reason) -> None:
+            nonlocal failed
+            failed += 1
+            if len(errors) < MAX_REPORTED_BULK_FAILURES:
+                errors.append({"id": doc_id, "error": reason})
+
+        for batch in batched(documents, max(1, int(batch_size))):
+            operations: list[dict] = []
+            for document in batch:
+                doc_id = document.get("id")
+                if doc_id is None:
+                    # Without a stable id the node invents one, so every run
+                    # would append another copy instead of overwriting.
+                    record_failure(None, "document has no id")
+                    continue
+                operations.append({"index": {"_id": str(doc_id)}})
+                operations.append(document.get("body") or {})
+
+            if not operations:
+                continue
+
+            with self._translated_errors():
+                response = client.bulk(index=real_index, operations=operations)
+
+            items = response.get("items") or []
+            if not response.get("errors"):
+                # One item per document, but fall back to the operation count
+                # for a node that answered without the detail.
+                indexed += len(items) if items else len(operations) // 2
+                continue
+
+            # One key per item, named after the action ("index"), holding the
+            # per-document result.
+            for item in items:
+                result = next(iter(item.values()), {}) if item else {}
+                error = result.get("error")
+                if error:
+                    record_failure(result.get("_id"), _describe_bulk_error(error))
+                else:
+                    indexed += 1
+
+        return {"indexed": indexed, "failed": failed, "errors": errors}
+
+    def refresh_index(self, name: str) -> bool:
         """Make just-indexed documents searchable immediately.
 
         Elasticsearch is near-real-time (documents become visible after the
         next periodic refresh, ~1s): consumers that index and search within
         the same request call this after their indexing loop.
+
+        An index that is not there is not an error, the same way deleting a
+        missing one is not: asking for documents to become searchable when
+        there are none has already happened. It used to raise, which put a
+        four hundred and four in front of anyone building an index for the
+        first time and made a working reindex read like a broken one.
+        Returns whether there was anything to refresh.
         """
+        from elasticsearch import NotFoundError
+
         client = self._client()
-        try:
-            client.indices.refresh(index=name)
-        except self._connection_errors() as exc:
-            raise self._unavailable(exc) from exc
+        with self._translated_errors():
+            try:
+                client.indices.refresh(index=self.index_name(name))
+                return True
+            except NotFoundError:
+                logger.debug("Index '%s' not found; nothing to refresh.", name)
+                return False
 
     def delete_document(self, index: str, id: str) -> bool:
         """Delete a document. Returns False (without failing) if it is missing."""
         from elasticsearch import NotFoundError
 
         client = self._client()
-        try:
-            client.delete(index=index, id=id)
-            return True
-        except NotFoundError:
-            logger.debug("Document '%s' not found in '%s'; nothing to delete.", id, index)
-            return False
-        except self._connection_errors() as exc:
-            raise self._unavailable(exc) from exc
+        with self._translated_errors():
+            try:
+                client.delete(index=self.index_name(index), id=id)
+                return True
+            except NotFoundError:
+                logger.debug(
+                    "Document '%s' not found in '%s'; nothing to delete.", id, index
+                )
+                return False
 
     def search(self, index: str, query_body: dict) -> dict:
         """Run a raw query body against an index.
 
         Returns ``{"hits": [<raw hit dicts>], "total": <int>}`` so consumers
-        get both ``_source`` and metadata (``_id``, ``_score``) per hit.
+        get both ``_source`` and metadata (``_id``, ``_score``) per hit. What
+        comes back is a list of candidates, not a list of things the reader is
+        allowed to see; deciding that is the owning feature's job.
         """
         client = self._client()
-        try:
-            response = client.search(index=index, body=query_body)
-        except self._connection_errors() as exc:
-            raise self._unavailable(exc) from exc
+        with self._translated_errors():
+            response = client.search(index=self.index_name(index), body=query_body)
 
         hits = response["hits"]["hits"]
         total = response["hits"]["total"]
@@ -209,19 +451,19 @@ class ElasticsearchService:
         from elasticsearch import NotFoundError
 
         client = self._client()
-        try:
-            client.indices.delete(index=name)
-            return True
-        except NotFoundError:
-            logger.debug("Index '%s' not found; nothing to delete.", name)
-            return False
-        except self._connection_errors() as exc:
-            raise self._unavailable(exc) from exc
+        with self._translated_errors():
+            try:
+                client.indices.delete(index=self.index_name(name))
+                return True
+            except NotFoundError:
+                logger.debug("Index '%s' not found; nothing to delete.", name)
+                return False
 
     def health(self) -> dict:
         """Status snapshot used by the `feature:elasticsearch status` command."""
         return {
             "url": self.url,
             "enabled": self.enabled,
+            "index_prefix": self.index_prefix,
             "available": self.available(),
         }

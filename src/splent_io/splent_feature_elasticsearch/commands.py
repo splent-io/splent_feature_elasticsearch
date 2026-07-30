@@ -22,6 +22,9 @@ def status():
 
     click.echo(f"  URL:     {info['url']}")
     click.echo(f"  Enabled: {'yes' if info['enabled'] else 'no'}")
+    # The node is shared by every product in the workspace, so the prefix is
+    # the only thing telling one product's indices from another's.
+    click.echo(f"  Indices: {info['index_prefix']}_*")
 
     if not info["enabled"]:
         click.secho("  Status:  disabled (ELASTICSEARCH_ENABLED=false)", fg="yellow")

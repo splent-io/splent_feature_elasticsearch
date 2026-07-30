@@ -44,7 +44,7 @@ docker     = ["docker-compose.dev.yml", "docker-compose.prod.yml"]
 
 [tool.splent.contract.requires]
 features = []
-env_vars = ["ELASTICSEARCH_ENABLED", "ELASTICSEARCH_URL"]
+env_vars = ["ELASTICSEARCH_ENABLED", "ELASTICSEARCH_INDEX_PREFIX", "ELASTICSEARCH_URL"]
 signals  = []
 
 [tool.splent.contract.extensible]

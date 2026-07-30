@@ -9,7 +9,9 @@ services:
       # splent_network (no host ports are published in production).
       - xpack.security.enabled=false
       - xpack.security.transport.ssl.enabled=false
-      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      # Heap size, tunable per deployment: the default suits a small node and
+      # a host with more room to spare deserves more.
+      - ES_JAVA_OPTS=${ELASTICSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
     healthcheck:
