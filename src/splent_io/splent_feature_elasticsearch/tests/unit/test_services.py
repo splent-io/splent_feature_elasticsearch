@@ -631,11 +631,13 @@ def test_health_reports_the_index_namespace(monkeypatch, client, service):
 
 # ── Two products must never land in one namespace ────────────────────────
 #
-# In development the CLI starts each feature as its own compose project,
-# named after the feature and not after the product, so every product in a
-# workspace shares one node. The prefix is the only thing keeping them
-# apart, and the way it is resolved when nobody set it is therefore a
-# safety property, not a convenience.
+# The CLI now gives each product its own node, its own data volume and its
+# own network, so the prefix is no longer the only thing keeping two
+# products apart. It stays a safety property all the same: a product may be
+# pointed at a node somebody else already runs, by setting ELASTICSEARCH_URL
+# to a shared cluster, and nothing in the feature can tell. How the prefix
+# resolves when nobody set one is therefore still the last line of defence,
+# not a convenience.
 
 
 def test_the_product_name_is_the_prefix_when_nothing_set_one(monkeypatch, client):
