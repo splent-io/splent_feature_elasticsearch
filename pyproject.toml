@@ -66,3 +66,18 @@ healthcheck = true
 
 [tool.splent.contract.docker.depends_on]
 services = []
+
+# ── Configuration ─────────────────────────────────────────────────────────
+# ELASTICSEARCH_URL is not here on purpose: its value names the feature's
+# container, and a connection string that points at infrastructure lives in
+# docker/.env.example next to the compose files that define it.
+[tool.splent.config]
+# Kill switch. False makes every operation degrade immediately without ever
+# opening a connection, which is how a deployment runs without a search node.
+ELASTICSEARCH_ENABLED = true
+# Namespace for this product's indices. __PRODUCT__ is resolved to the
+# product name by product:env --merge and product:build; an empty value
+# makes the service fall back to the running product's name, which is the
+# same name. It matters whenever a product is pointed at a node it did not
+# start, because index names are a node-wide namespace.
+ELASTICSEARCH_INDEX_PREFIX = "__PRODUCT__"
