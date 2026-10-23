@@ -831,6 +831,181 @@ def test_a_refused_request_is_a_request_error(client, service):
         service.search("posts", {"query": {"match_all": {}}})
 
 
+# ── ensure_index with settings ───────────────────────────────────────────
+
+
+def test_ensure_index_creates_with_settings_and_mappings(client, service):
+    """Custom analyzers are settings, and an open index takes no new ones."""
+    client.indices.exists.return_value = False
+    settings = {
+        "analysis": {
+            "analyzer": {"folded": {"type": "custom", "tokenizer": "standard"}}
+        }
+    }
+    mappings = {"properties": {"title": {"type": "text", "analyzer": "folded"}}}
+
+    assert service.ensure_index("posts", mappings=mappings, settings=settings) is True
+
+    client.indices.create.assert_called_once_with(
+        index="splent_posts", mappings=mappings, settings=settings
+    )
+
+
+def test_ensure_index_with_settings_only(client, service):
+    client.indices.exists.return_value = False
+    settings = {"index": {"number_of_shards": 1, "number_of_replicas": 0}}
+
+    service.ensure_index("posts", settings=settings)
+
+    client.indices.create.assert_called_once_with(
+        index="splent_posts", settings=settings
+    )
+
+
+def test_ensure_index_leaves_an_existing_index_alone_whatever_the_settings(
+    client, service
+):
+    client.indices.exists.return_value = True
+
+    assert (
+        service.ensure_index("posts", settings={"index": {"number_of_shards": 3}})
+        is False
+    )
+    client.indices.create.assert_not_called()
+
+
+# ── delete_by_query ──────────────────────────────────────────────────────
+
+
+def test_delete_by_query_deletes_in_the_prefixed_index(client, service):
+    client.delete_by_query.return_value = {"deleted": 4, "version_conflicts": 0}
+
+    deleted = service.delete_by_query("posts", {"term": {"dataset_id": 7}})
+
+    assert deleted == 4
+    client.delete_by_query.assert_called_once_with(
+        index="splent_posts",
+        query={"term": {"dataset_id": 7}},
+        conflicts="proceed",
+        refresh=True,
+    )
+
+
+def test_delete_by_query_can_skip_the_refresh(client, service):
+    client.delete_by_query.return_value = {"deleted": 0}
+
+    service.delete_by_query("posts", {"match_all": {}}, refresh=False)
+
+    assert client.delete_by_query.call_args.kwargs["refresh"] is False
+
+
+def test_delete_by_query_on_a_missing_index_deletes_nothing(client, service):
+    client.delete_by_query.side_effect = _not_found()
+    assert service.delete_by_query("posts", {"match_all": {}}) == 0
+
+
+def test_delete_by_query_raises_unavailable_on_connection_error(client, service):
+    client.delete_by_query.side_effect = ESConnectionError("connection refused")
+    with pytest.raises(ElasticsearchUnavailable):
+        service.delete_by_query("posts", {"match_all": {}})
+
+
+def test_delete_by_query_raises_request_error_when_rejected(client, service):
+    client.delete_by_query.side_effect = _bad_request()
+    with pytest.raises(ElasticsearchRequestError):
+        service.delete_by_query("posts", {"query": {"match_all": {}}})
+
+
+# ── Aliases ──────────────────────────────────────────────────────────────
+
+
+def test_alias_targets_lists_the_real_indices(client, service):
+    client.indices.get_alias.return_value = {
+        "splent_pages_v2": {"aliases": {"splent_pages": {}}},
+        "splent_pages_v1": {"aliases": {"splent_pages": {}}},
+    }
+
+    assert service.alias_targets("pages") == ["splent_pages_v1", "splent_pages_v2"]
+    client.indices.get_alias.assert_called_once_with(name="splent_pages")
+
+
+def test_alias_targets_of_no_alias_is_empty(client, service):
+    client.indices.get_alias.side_effect = _not_found()
+    assert service.alias_targets("pages") == []
+
+
+def test_point_alias_moves_every_reader_in_one_step(client, service):
+    client.indices.get_alias.return_value = {"splent_pages_v1": {"aliases": {}}}
+
+    previous = service.point_alias("pages", "pages_v2")
+
+    assert previous == ["splent_pages_v1"]
+    client.indices.update_aliases.assert_called_once_with(
+        actions=[
+            {"remove": {"index": "splent_pages_v1", "alias": "splent_pages"}},
+            {"add": {"index": "splent_pages_v2", "alias": "splent_pages"}},
+        ]
+    )
+
+
+def test_point_alias_creates_the_alias_the_first_time(client, service):
+    client.indices.get_alias.side_effect = _not_found()
+    client.indices.exists.return_value = False
+
+    assert service.point_alias("pages", "pages_v1") == []
+    client.indices.update_aliases.assert_called_once_with(
+        actions=[{"add": {"index": "splent_pages_v1", "alias": "splent_pages"}}]
+    )
+
+
+def test_point_alias_to_where_it_already_points_changes_nothing(client, service):
+    client.indices.get_alias.return_value = {"splent_pages_v1": {"aliases": {}}}
+
+    assert service.point_alias("pages", "pages_v1") == []
+    client.indices.update_aliases.assert_called_once_with(
+        actions=[{"add": {"index": "splent_pages_v1", "alias": "splent_pages"}}]
+    )
+
+
+def test_point_alias_refuses_to_delete_an_index_in_its_way(client, service):
+    """An index built before versioning holds the alias's name. Deleting it
+    is the caller's decision, not a side effect."""
+    client.indices.get_alias.side_effect = _not_found()
+    client.indices.exists.return_value = True
+
+    with pytest.raises(ElasticsearchRequestError) as raised:
+        service.point_alias("pages", "pages_v1")
+
+    assert "replace_index=True" in str(raised.value)
+    client.indices.update_aliases.assert_not_called()
+
+
+def test_point_alias_replaces_an_index_in_its_way_when_asked(client, service):
+    client.indices.get_alias.side_effect = _not_found()
+    client.indices.exists.return_value = True
+
+    service.point_alias("pages", "pages_v1", replace_index=True)
+
+    client.indices.update_aliases.assert_called_once_with(
+        actions=[
+            {"remove_index": {"index": "splent_pages"}},
+            {"add": {"index": "splent_pages_v1", "alias": "splent_pages"}},
+        ]
+    )
+
+
+def test_an_alias_cannot_be_its_own_index(client, service):
+    with pytest.raises(ElasticsearchRequestError):
+        service.point_alias("pages", "pages")
+    client.indices.update_aliases.assert_not_called()
+
+
+def test_point_alias_raises_unavailable_on_connection_error(client, service):
+    client.indices.get_alias.side_effect = ESConnectionError("connection refused")
+    with pytest.raises(ElasticsearchUnavailable):
+        service.point_alias("pages", "pages_v2")
+
+
 # ── feature:elasticsearch status ─────────────────────────────────────────
 
 

@@ -33,7 +33,7 @@ cli_version = "1.14.0"
 # and provides.routes_manual (routes built from configuration at
 # registration time, which have no literal path to find in source).
 [tool.splent.contract]
-description = "Generic Elasticsearch infrastructure, secured in production, with an ElasticsearchService (index/search) that degrades gracefully"
+description = "Generic Elasticsearch infrastructure, secured in production, with an ElasticsearchService (index, search, aliases) that degrades gracefully"
 archetype = "service"
 
 [tool.splent.contract.provides]

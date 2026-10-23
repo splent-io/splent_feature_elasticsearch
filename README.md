@@ -7,10 +7,12 @@ Ships a single-node Elasticsearch 8.x container and a generic, domain-agnostic
 ## What it provides
 
 - `ElasticsearchService` (registered in the service locator):
-  `available()`, `index_name(name)`, `ensure_index(name, mappings=None)`,
+  `available()`, `index_name(name)`,
+  `ensure_index(name, mappings=None, settings=None)`,
   `index_document(index, id, body)`, `bulk_index(index, documents)`,
-  `delete_document(index, id)`, `refresh_index(name)`,
-  `search(index, query_body)`, `delete_index(name)`, `health()`.
+  `delete_document(index, id)`, `delete_by_query(index, query)`,
+  `refresh_index(name)`, `search(index, query_body)`, `delete_index(name)`,
+  `alias_targets(alias)`, `point_alias(alias, index)`, `health()`.
 - Docker: `docker/docker-compose.dev.yml` (host port published, security
   off) and `docker/docker-compose.prod.yml` (no port published, security
   on), both with a healthcheck and a named `elasticsearch_data` volume.
@@ -80,6 +82,48 @@ and returns whatever documents it is given; whether a particular reader may see
 a particular hit is decided at request time by the feature that owns the
 material.
 
+## Analyzers and mappings
+
+`ensure_index` takes the index settings as well as the mappings. A mapping
+that names a custom analyzer needs it in the settings at creation, because an
+open index takes no new analyzers:
+
+```python
+es.ensure_index(
+    "pages_v1",
+    settings={"analysis": {"analyzer": {"folded": {
+        "type": "custom", "tokenizer": "standard",
+        "filter": ["lowercase", "asciifolding"],
+    }}}},
+    mappings={"properties": {"title": {"type": "text", "analyzer": "folded"}}},
+)
+```
+
+An index that already exists is left as it is, whatever either argument says.
+
+## Changing a mapping without emptying search
+
+Deleting an index to build it again with a new mapping leaves search empty
+until the reindex ends. Instead, build each version under a name of its own
+and reach it through an alias, which `point_alias` moves in one atomic step:
+
+```python
+es.ensure_index("pages_v2", mappings=MAPPINGS, settings=SETTINGS)
+es.bulk_index("pages_v2", documents)
+es.refresh_index("pages_v2")
+for old in es.point_alias("pages", "pages_v2"):
+    es.delete_index(old)
+```
+
+Readers and writers keep using `pages` throughout. `point_alias` returns the
+indices the alias pointed at before, and `alias_targets("pages")` says where it
+points now.
+
+An index created before versioning holds the alias's own name, and an alias
+cannot share it. `point_alias("pages", "pages_v1")` refuses in that case;
+`replace_index=True` deletes that index in the same atomic step, once the new
+one is built.
+
 ## Graceful degradation and typed errors
 
 Elasticsearch is a soft dependency. `available()` never raises, and every other
@@ -122,6 +166,20 @@ es.refresh_index("pages")
 Only a failure of the request itself raises. Per-document failures come back in
 the report, with the error list capped so a broken mapping cannot flood a log.
 
+## Deleting by query
+
+`delete_by_query(index, query)` deletes every document the query clause
+matches and returns how many went:
+
+```python
+es.delete_by_query("pages", {"term": {"dataset_id": 7}})   # 12
+```
+
+`query` is the clause itself, not a whole search body. A document changed
+while the deletion runs is skipped rather than failing the rest, the deletion
+is visible to the next search unless `refresh=False`, and a missing index
+deletes nothing without raising.
+
 ## Configuration
 
 | Env var | Default | Purpose |
@@ -148,6 +206,9 @@ which asks for the password and carries the heap.
   `deploy/.env` before `docker compose up`. An existing data volume keeps its
   indices: the node takes the password on the next start.
 - `health()` reports `auth`, `status` and `error` besides what it did.
+- `_client()` and `_translated_errors()` stay as they were, but they were
+  never public: `ensure_index(settings=...)`, `delete_by_query` and the
+  aliases cover what a consumer reached them for.
 
 ## Tests
 

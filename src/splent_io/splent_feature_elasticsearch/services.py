@@ -7,7 +7,7 @@ query; this service only provides the transport:
 
     es = service_proxy("ElasticsearchService")
     if es.available():
-        es.ensure_index("posts", mappings={...})
+        es.ensure_index("posts", mappings={...}, settings={...})
         es.index_document("posts", post.id, {"title": post.title})
 
 One node, many products
@@ -21,6 +21,14 @@ ELASTICSEARCH_INDEX_PREFIX, which the product's .env resolves to the product
 name, so "pages" becomes "innosoft_app_pages" over here and
 "diversolab_app_pages" over there. Callers keep passing their own short
 names; ``index_name()`` tells them the real one when they need to see it.
+
+Changing a mapping
+------------------
+An index cannot take new analyzers once it exists, and deleting it to build
+it again leaves search empty until the reindex ends. So an index that may
+change is built under a versioned name and reached through an alias:
+``ensure_index("pages_v2", ...)``, fill it with ``bulk_index``, then
+``point_alias("pages", "pages_v2")`` moves every reader in one atomic step.
 
 Credentials
 -----------
@@ -349,8 +357,16 @@ class ElasticsearchService:
             logger.debug("Elasticsearch ping failed for %s: %s", self.display_url, exc)
             return False
 
-    def ensure_index(self, name: str, mappings: dict | None = None) -> bool:
+    def ensure_index(
+        self, name: str, mappings: dict | None = None, settings: dict | None = None
+    ) -> bool:
         """Create an index if it does not exist. Idempotent.
+
+        ``settings`` are the index settings, analyzers and tokenizers among
+        them. A mapping that names a custom analyzer needs it at creation,
+        because an open index takes no new analyzers. An index that already
+        exists, or an alias of that name, is left as it is, whatever either
+        argument says: changing a mapping is a new index and ``point_alias``.
 
         Returns True when the index was created, False when it already existed.
         """
@@ -365,6 +381,8 @@ class ElasticsearchService:
                 kwargs = {}
                 if mappings:
                     kwargs["mappings"] = mappings
+                if settings:
+                    kwargs["settings"] = settings
                 client.indices.create(index=index, **kwargs)
                 return True
             except BadRequestError as exc:
@@ -490,6 +508,32 @@ class ElasticsearchService:
                 )
                 return False
 
+    def delete_by_query(self, index: str, query: dict, refresh: bool = True) -> int:
+        """Delete every document ``query`` matches. Returns how many went.
+
+        ``query`` is the query clause itself, ``{"term": {"dataset_id": 7}}``,
+        not a whole search body. A document changed while the deletion runs
+        is skipped rather than failing the rest, and ``refresh`` makes the
+        deletion visible to the next search, which is what a caller that
+        removes something and redirects to a listing expects. An index that
+        is not there has nothing to delete, which is not an error.
+        """
+        from elasticsearch import NotFoundError
+
+        client = self._client()
+        with self._translated_errors():
+            try:
+                response = client.delete_by_query(
+                    index=self.index_name(index),
+                    query=query,
+                    conflicts="proceed",
+                    refresh=refresh,
+                )
+            except NotFoundError:
+                logger.debug("Index '%s' not found; nothing to delete.", index)
+                return 0
+        return int(response.get("deleted") or 0)
+
     def search(self, index: str, query_body: dict) -> dict:
         """Run a raw query body against an index.
 
@@ -520,6 +564,75 @@ class ElasticsearchService:
             except NotFoundError:
                 logger.debug("Index '%s' not found; nothing to delete.", name)
                 return False
+
+    # ── Aliases ──────────────────────────────────────────────────────────
+
+    def alias_targets(self, alias: str) -> list[str]:
+        """Real names of the indices ``alias`` points at, [] if it is no alias.
+
+        A concrete index of that name is not an alias either, so it gives [].
+        The names come back prefixed, ready for ``delete_index``.
+        """
+        from elasticsearch import NotFoundError
+
+        client = self._client()
+        with self._translated_errors():
+            try:
+                response = client.indices.get_alias(name=self.index_name(alias))
+            except NotFoundError:
+                return []
+        return sorted(response)
+
+    def point_alias(
+        self, alias: str, index: str, replace_index: bool = False
+    ) -> list[str]:
+        """Point ``alias`` at ``index`` and nothing else, in one atomic step.
+
+        How a mapping changes without a moment of empty search::
+
+            es.ensure_index("pages_v2", mappings=..., settings=...)
+            es.bulk_index("pages_v2", documents)
+            es.refresh_index("pages_v2")
+            for old in es.point_alias("pages", "pages_v2"):
+                es.delete_index(old)
+
+        Readers and writers keep using "pages" throughout. Returns the real
+        names of the indices the alias pointed at before, for the caller to
+        delete once it is satisfied with the new one.
+
+        An alias cannot share its name with an index, and an index built
+        before versioning is exactly that: "pages" created directly. With
+        ``replace_index=True`` that index is deleted in the same atomic step;
+        without it the call is refused, because it would throw away an index
+        the caller may not have meant to.
+        """
+        real_alias = self.index_name(alias)
+        real_index = self.index_name(index)
+        if real_alias == real_index:
+            raise ElasticsearchRequestError(
+                f"'{real_alias}' cannot be an alias of itself. Build the index "
+                f"under a versioned name, such as '{alias}_v1'."
+            )
+
+        targets = self.alias_targets(alias)
+        previous = [name for name in targets if name != real_index]
+        actions = [
+            {"remove": {"index": name, "alias": real_alias}} for name in previous
+        ]
+
+        client = self._client()
+        with self._translated_errors():
+            if not targets and client.indices.exists(index=real_alias):
+                if not replace_index:
+                    raise ElasticsearchRequestError(
+                        f"'{real_alias}' is an index, not an alias. Pass "
+                        f"replace_index=True to delete it as the alias takes "
+                        f"its name."
+                    )
+                actions.append({"remove_index": {"index": real_alias}})
+            actions.append({"add": {"index": real_index, "alias": real_alias}})
+            client.indices.update_aliases(actions=actions)
+        return previous
 
     # ── Status ───────────────────────────────────────────────────────────
 
