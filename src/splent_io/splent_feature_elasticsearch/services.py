@@ -59,6 +59,7 @@ plain scripts and tests.
 
 import logging
 import os
+import time
 from contextlib import contextmanager
 from itertools import batched
 from urllib.parse import urlsplit, urlunsplit
@@ -89,6 +90,11 @@ DEFAULT_BULK_BATCH_SIZE = 500
 # a broken mapping fails on every single document, and handing ten thousand
 # error strings to a CLI command helps nobody; the counts stay exact.
 MAX_REPORTED_BULK_FAILURES = 20
+
+# Seconds between two warnings about one node refusing available(). Every
+# search asks, and one line every few minutes is enough to be found in the
+# log without burying the rest of it.
+REFUSAL_WARNING_INTERVAL = 300
 
 
 class ElasticsearchError(RuntimeError):
@@ -129,6 +135,9 @@ class ElasticsearchRequestError(ElasticsearchError):
 # per-instance caching would recreate the client constantly.
 _clients: dict[tuple, object] = {}
 
+# When available() last warned about each node refusing it, by display URL.
+_refusals_warned_at: dict[str, float] = {}
+
 
 def _build_client(url: str, **auth):
     """Create the raw Elasticsearch client. Isolated so tests can patch it.
@@ -157,6 +166,7 @@ def _without_credentials(url: str) -> str:
 def reset_client_cache() -> None:
     """Drop cached clients (used by tests and after config changes)."""
     _clients.clear()
+    _refusals_warned_at.clear()
 
 
 def _describe_bulk_error(error) -> str:
@@ -348,14 +358,52 @@ class ElasticsearchService:
     # ── Public API ───────────────────────────────────────────────────────
 
     def available(self) -> bool:
-        """True when Elasticsearch is enabled and answers a ping. Never raises."""
+        """True when Elasticsearch is enabled and answers. Never raises.
+
+        It asks the node who it is rather than pinging it. A ping turns a
+        node that refuses the credentials into a plain False with nothing in
+        the log, and that is the usual failure once security is on: every
+        search would fall back without a word. So a refusal is a warning, at
+        most one every REFUSAL_WARNING_INTERVAL seconds per node, while a
+        node that does not answer stays at debug, since that is the soft
+        dependency being down, which consumers already handle.
+        """
         if not self.enabled:
             return False
         try:
-            return bool(self._client().ping())
+            self._client().info()
         except Exception as exc:
-            logger.debug("Elasticsearch ping failed for %s: %s", self.display_url, exc)
+            if self._is_rejection(exc):
+                self._warn_refused(exc)
+            else:
+                logger.debug(
+                    "Elasticsearch at %s did not answer: %s", self.display_url, exc
+                )
             return False
+        return True
+
+    def _is_rejection(self, exc: Exception) -> bool:
+        try:
+            return isinstance(exc, self._rejection_errors())
+        except ImportError:
+            # No client installed, so nothing can have been refused, and
+            # available() promises not to raise.
+            return False
+
+    def _warn_refused(self, exc: Exception) -> None:
+        node = self.display_url
+        now = time.monotonic()
+        last = _refusals_warned_at.get(node)
+        if last is not None and now - last < REFUSAL_WARNING_INTERVAL:
+            return
+        _refusals_warned_at[node] = now
+        logger.warning(
+            "Elasticsearch at %s refused the client, so searches fall back "
+            "until it is fixed; check ELASTICSEARCH_PASSWORD or "
+            "ELASTICSEARCH_API_KEY: %s",
+            node,
+            exc,
+        )
 
     def ensure_index(
         self, name: str, mappings: dict | None = None, settings: dict | None = None

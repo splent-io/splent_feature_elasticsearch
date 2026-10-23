@@ -236,24 +236,58 @@ def test_operations_do_not_prefix_an_already_prefixed_name(
 # ── available() — never raises ───────────────────────────────────────────
 
 
-def test_available_true_when_ping_succeeds(client, service):
-    client.ping.return_value = True
+def test_available_true_when_the_node_answers(client, service):
+    client.info.return_value = {"version": {"number": "8.18.4"}}
     assert service.available() is True
 
 
-def test_available_false_when_ping_returns_false(client, service):
-    client.ping.return_value = False
+def test_available_false_when_the_node_is_unreachable(client, service, caplog):
+    client.info.side_effect = ESConnectionError("connection refused")
+    with caplog.at_level("DEBUG", logger=services.__name__):
+        assert service.available() is False
+    # A soft dependency that is down is what consumers handle, not news.
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_available_false_when_the_node_times_out(client, service):
+    client.info.side_effect = ConnectionTimeout("timed out")
     assert service.available() is False
 
 
-def test_available_false_when_ping_raises(client, service):
-    client.ping.side_effect = ESConnectionError("connection refused")
-    assert service.available() is False
+def test_available_warns_when_the_node_refuses_the_credentials(
+    monkeypatch, client, service, caplog
+):
+    """A ping made this a silent False, and every search fell back to SQL
+    without a line in the log after a password was rotated wrong."""
+    monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "wrong")
+    client.info.side_effect = _unauthorized()
+
+    with caplog.at_level("WARNING", logger=services.__name__):
+        assert service.available() is False
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "refused" in warnings[0]
+    assert "ELASTICSEARCH_PASSWORD" in warnings[0]
+    assert "wrong" not in warnings[0]
 
 
-def test_available_false_when_ping_times_out(client, service):
-    client.ping.side_effect = ConnectionTimeout("timed out")
-    assert service.available() is False
+def test_a_refusal_is_warned_about_once_in_a_while_not_per_search(
+    client, service, caplog
+):
+    client.info.side_effect = _unauthorized()
+    clock = [1000.0]
+
+    with (
+        patch.object(services.time, "monotonic", side_effect=lambda: clock[0]),
+        caplog.at_level("WARNING", logger=services.__name__),
+    ):
+        for _ in range(5):
+            service.available()
+        clock[0] += services.REFUSAL_WARNING_INTERVAL
+        service.available()
+
+    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 2
 
 
 def test_available_false_when_disabled_without_touching_client(monkeypatch, service):
@@ -647,7 +681,7 @@ def test_health_reports_available(client, service):
 
 def test_health_reports_the_index_namespace(monkeypatch, client, service):
     monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "egc_wiki")
-    client.ping.return_value = True
+    client.info.return_value = {"version": {"number": "8.18.4"}}
     assert service.health()["index_prefix"] == "egc_wiki"
 
 

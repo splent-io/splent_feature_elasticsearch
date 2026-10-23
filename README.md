@@ -130,6 +130,12 @@ Elasticsearch is a soft dependency. `available()` never raises, and every other
 operation raises `ElasticsearchError`, never a raw client exception. Two
 subclasses say what happened and what to do about it.
 
+`available()` is False both when the node does not answer and when it
+answers and refuses, and a consumer falls back either way. The second is
+almost always wrong credentials, so it is logged as a warning, at most one
+every five minutes per node, while a node that is down is only logged at
+debug.
+
 | Exception | Meaning | Usual response |
 | --- | --- | --- |
 | `ElasticsearchUnavailable` | Disabled, or the node could not be reached. | Fall back to a slower search. |
@@ -206,6 +212,8 @@ which asks for the password and carries the heap.
   `deploy/.env` before `docker compose up`. An existing data volume keeps its
   indices: the node takes the password on the next start.
 - `health()` reports `auth`, `status` and `error` besides what it did.
+- `available()` calls the client's `info()` instead of `ping()`. A test that
+  mocks the client and sets `ping()` has to set `info()` now.
 - `_client()` and `_translated_errors()` stay as they were, but they were
   never public: `ensure_index(settings=...)`, `delete_by_query` and the
   aliases cover what a consumer reached them for.
