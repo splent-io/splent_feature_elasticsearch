@@ -12,17 +12,22 @@ query; this service only provides the transport:
 
 One node, many products
 -----------------------
-In development the CLI starts each feature as its own compose project, named
-after the feature reference with no product name in it, so every product in
-the workspace talks to the same Elasticsearch container and writes into the
-same data volume. Index names are a flat, node-wide namespace, which means
-two products that both index "pages" would overwrite each other's documents
-and answer searches with each other's material. Every index name given to
-this service is therefore prefixed with ELASTICSEARCH_INDEX_PREFIX, which the
-product's .env resolves to the product name, so "pages" becomes
-"innosoft_app_pages" over here and "diversolab_app_pages" over there. Callers
-keep passing their own short names; ``index_name()`` tells them the real one
-when they need to see it.
+Index names are a flat, node-wide namespace, so two products writing to one
+node that both index "pages" would overwrite each other's documents and
+answer searches with each other's material. Each product runs a node of its
+own, but nothing stops a product from being pointed at a node somebody else
+runs. Every index name given to this service is therefore prefixed with
+ELASTICSEARCH_INDEX_PREFIX, which the product's .env resolves to the product
+name, so "pages" becomes "innosoft_app_pages" over here and
+"diversolab_app_pages" over there. Callers keep passing their own short
+names; ``index_name()`` tells them the real one when they need to see it.
+
+Credentials
+-----------
+The production node runs with security on. The client signs in with
+ELASTICSEARCH_API_KEY when it is set, else as ELASTICSEARCH_USERNAME with
+ELASTICSEARCH_PASSWORD, else not at all, which is what the development node
+expects. Credentials never appear in a message this service writes.
 
 An index is a cache and never an authority on who may read what. This service
 stores and returns whatever documents it is given, and the feature that owns
@@ -38,15 +43,17 @@ node could not be reached or :class:`ElasticsearchRequestError` when the node
 answered and refused the request. Nothing from the underlying client escapes.
 
 Configuration (see config.py): ELASTICSEARCH_URL, ELASTICSEARCH_ENABLED,
-ELASTICSEARCH_INDEX_PREFIX. All are read from app.config when a Flask app
-context is active, falling back to the environment so the service also works
-in plain scripts and tests.
+ELASTICSEARCH_INDEX_PREFIX, ELASTICSEARCH_USERNAME, ELASTICSEARCH_PASSWORD,
+ELASTICSEARCH_API_KEY. All are read from app.config when a Flask app context
+is active, falling back to the environment so the service also works in
+plain scripts and tests.
 """
 
 import logging
 import os
 from contextlib import contextmanager
 from itertools import batched
+from urllib.parse import urlsplit, urlunsplit
 
 from flask import current_app, has_app_context
 
@@ -57,6 +64,10 @@ logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 5
 
 DEFAULT_URL = "http://localhost:9200"
+
+# The superuser the production node creates from ELASTIC_PASSWORD, and who
+# the client signs in as when only a password is configured.
+DEFAULT_USERNAME = "elastic"
 
 # Namespace used when ELASTICSEARCH_INDEX_PREFIX is unset, which happens in
 # bare scripts and tests but not in a product: product:env resolves the
@@ -105,17 +116,34 @@ class ElasticsearchRequestError(ElasticsearchError):
     """
 
 
-# One client per URL, shared across service instances. service_proxy()
-# instantiates a fresh service on every access, so per-instance caching
-# would recreate the client constantly.
-_clients: dict[str, object] = {}
+# One client per URL and credentials, shared across service instances.
+# service_proxy() instantiates a fresh service on every access, so
+# per-instance caching would recreate the client constantly.
+_clients: dict[tuple, object] = {}
 
 
-def _build_client(url: str):
-    """Create the raw Elasticsearch client. Isolated so tests can patch it."""
+def _build_client(url: str, **auth):
+    """Create the raw Elasticsearch client. Isolated so tests can patch it.
+
+    ``auth`` is what the client takes for a node with security on,
+    ``api_key=...`` or ``basic_auth=(user, password)``, and nothing at all
+    for a node without it.
+    """
     from elasticsearch import Elasticsearch
 
-    return Elasticsearch(hosts=[url], request_timeout=REQUEST_TIMEOUT)
+    return Elasticsearch(hosts=[url], request_timeout=REQUEST_TIMEOUT, **auth)
+
+
+def _without_credentials(url: str) -> str:
+    """``url`` with any user and password in it taken out.
+
+    Every message this service writes names the node, and a URL may carry
+    credentials, which a log line or a pasted status must not.
+    """
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    return urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]))
 
 
 def reset_client_cache() -> None:
@@ -150,6 +178,40 @@ class ElasticsearchService:
         return self._cfg("ELASTICSEARCH_URL", DEFAULT_URL)
 
     @property
+    def display_url(self) -> str:
+        """The node's URL as it may be shown, without credentials."""
+        return _without_credentials(self.url)
+
+    @property
+    def auth(self) -> dict:
+        """The credentials the client signs in with, as client arguments.
+
+        An API key wins when there is one: it is what a cluster this feature
+        does not run hands out, and a product pointed at such a cluster
+        still carries the password of its own idle node. Without a key, a
+        password means the user and that password. Without either, the
+        client sends nothing, which is what a node without security wants.
+        """
+        api_key = str(self._cfg("ELASTICSEARCH_API_KEY", "") or "").strip()
+        if api_key:
+            return {"api_key": api_key}
+        password = str(self._cfg("ELASTICSEARCH_PASSWORD", "") or "")
+        if password:
+            username = str(self._cfg("ELASTICSEARCH_USERNAME", "") or "").strip()
+            return {"basic_auth": (username or DEFAULT_USERNAME, password)}
+        return {}
+
+    @property
+    def auth_mode(self) -> str:
+        """How the client signs in, as the status command shows it."""
+        auth = self.auth
+        if "api_key" in auth:
+            return "api key"
+        if "basic_auth" in auth:
+            return f"user {auth['basic_auth'][0]}"
+        return "none"
+
+    @property
     def enabled(self) -> bool:
         value = self._cfg("ELASTICSEARCH_ENABLED", "true")
         if isinstance(value, str):
@@ -160,13 +222,11 @@ class ElasticsearchService:
     def index_prefix(self) -> str:
         """The namespace this product's indices live under on the node.
 
-        Every product on a node shares one flat namespace, and in
-        development they really do share a node: the CLI starts each feature
-        as its own compose project named after the feature, with no product
-        in the name, so one Elasticsearch serves every product in the
-        workspace. Two products that landed on the same prefix would write
-        into each other's indices, and a reindex by either would delete the
-        other's.
+        Every product on a node shares one flat namespace. Each product runs
+        a node of its own, but one may be pointed at a node somebody else
+        runs, and two products that landed on the same prefix there would
+        write into each other's indices, and a reindex by either would
+        delete the other's.
 
         So an unset prefix, or one still holding the unresolved __PRODUCT__
         placeholder because no product ever merged this feature's .env,
@@ -216,10 +276,12 @@ class ElasticsearchService:
                 "Elasticsearch is disabled (ELASTICSEARCH_ENABLED=false)."
             )
         url = self.url
-        client = _clients.get(url)
+        auth = self.auth
+        key = (url, *sorted(auth.items()))
+        client = _clients.get(key)
         if client is None:
-            client = _build_client(url)
-            _clients[url] = client
+            client = _build_client(url, **auth)
+            _clients[key] = client
         return client
 
     # ── Error translation ────────────────────────────────────────────────
@@ -251,12 +313,12 @@ class ElasticsearchService:
         return (ESConnectionError, ConnectionTimeout, TransportError)
 
     def _unavailable(self, exc: Exception) -> ElasticsearchUnavailable:
-        message = f"Elasticsearch at {self.url} is unreachable: {exc}"
+        message = f"Elasticsearch at {self.display_url} is unreachable: {exc}"
         logger.warning(message)
         return ElasticsearchUnavailable(message)
 
     def _rejected(self, exc: Exception) -> ElasticsearchRequestError:
-        message = f"Elasticsearch at {self.url} rejected the request: {exc}"
+        message = f"Elasticsearch at {self.display_url} rejected the request: {exc}"
         logger.warning(message)
         return ElasticsearchRequestError(message)
 
@@ -284,7 +346,7 @@ class ElasticsearchService:
         try:
             return bool(self._client().ping())
         except Exception as exc:
-            logger.debug("Elasticsearch ping failed for %s: %s", self.url, exc)
+            logger.debug("Elasticsearch ping failed for %s: %s", self.display_url, exc)
             return False
 
     def ensure_index(self, name: str, mappings: dict | None = None) -> bool:
@@ -459,11 +521,36 @@ class ElasticsearchService:
                 logger.debug("Index '%s' not found; nothing to delete.", name)
                 return False
 
+    # ── Status ───────────────────────────────────────────────────────────
+
     def health(self) -> dict:
-        """Status snapshot used by the `feature:elasticsearch status` command."""
-        return {
-            "url": self.url,
+        """Status snapshot used by the `feature:elasticsearch status` command.
+
+        ``status`` is "disabled", "available", "unreachable" (nothing
+        answered) or "refused" (the node answered and said no, which after
+        turning security on usually means the credentials), with the reason
+        in ``error``. A ping cannot tell the last two apart, so this asks the
+        node who it is instead. A node that fails is reported, not raised.
+        """
+        info = {
+            "url": self.display_url,
             "enabled": self.enabled,
+            "auth": self.auth_mode,
             "index_prefix": self.index_prefix,
-            "available": self.available(),
+            "available": False,
+            "status": "disabled",
+            "error": None,
         }
+        if not info["enabled"]:
+            return info
+        try:
+            client = self._client()
+            with self._translated_errors():
+                client.info()
+        except ElasticsearchRequestError as exc:
+            info.update(status="refused", error=str(exc))
+        except Exception as exc:
+            info.update(status="unreachable", error=str(exc))
+        else:
+            info.update(status="available", available=True)
+        return info

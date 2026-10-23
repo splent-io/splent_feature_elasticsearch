@@ -8,19 +8,21 @@ are exercised for real.
 
 Index names are asserted as they go on the wire, prefix included, because the
 prefix is what keeps two products that share a node out of each other's
-documents. With no ELASTICSEARCH_INDEX_PREFIX set the service falls back to
-"splent", so a plain "posts" reaches the node as "splent_posts".
+documents. Every test runs with ELASTICSEARCH_INDEX_PREFIX=splent, so a plain
+"posts" reaches the node as "splent_posts".
 """
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from elasticsearch import BadRequestError
+from click.testing import CliRunner
+from elasticsearch import AuthenticationException, BadRequestError
 from elasticsearch import ConnectionError as ESConnectionError
 from elasticsearch import ConnectionTimeout, NotFoundError, SerializationError
+from flask import Flask
 
-from splent_io.splent_feature_elasticsearch import services
+from splent_io.splent_feature_elasticsearch import commands, config, services
 from splent_io.splent_feature_elasticsearch.services import (
     ElasticsearchError,
     ElasticsearchRequestError,
@@ -52,6 +54,15 @@ def _bad_request(message: str = "parsing_exception") -> BadRequestError:
     )
 
 
+def _unauthorized() -> AuthenticationException:
+    """What a node with security on answers a client without credentials."""
+    return AuthenticationException(
+        message="security_exception",
+        meta=SimpleNamespace(status=401),
+        body={"error": {"type": "security_exception", "reason": "missing credentials"}},
+    )
+
+
 def _bulk_response(items, errors=False) -> dict:
     return {"took": 3, "errors": errors, "items": items}
 
@@ -80,9 +91,15 @@ def clean_env(monkeypatch):
     refusal by accident. SPLENT_APP is cleared for the same reason, since
     the environment these run in has one.
     """
-    monkeypatch.delenv("ELASTICSEARCH_URL", raising=False)
-    monkeypatch.delenv("ELASTICSEARCH_ENABLED", raising=False)
-    monkeypatch.delenv("SPLENT_APP", raising=False)
+    for key in (
+        "ELASTICSEARCH_URL",
+        "ELASTICSEARCH_ENABLED",
+        "ELASTICSEARCH_USERNAME",
+        "ELASTICSEARCH_PASSWORD",
+        "ELASTICSEARCH_API_KEY",
+        "SPLENT_APP",
+    ):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "splent")
     services.reset_client_cache()
     yield
@@ -611,16 +628,21 @@ def test_health_reports_disabled_without_network(monkeypatch, service):
     assert info == {
         "url": "http://localhost:9200",
         "enabled": False,
+        "auth": "none",
         "index_prefix": "splent",
         "available": False,
+        "status": "disabled",
+        "error": None,
     }
 
 
 def test_health_reports_available(client, service):
-    client.ping.return_value = True
+    client.info.return_value = {"version": {"number": "8.18.4"}}
     info = service.health()
     assert info["enabled"] is True
     assert info["available"] is True
+    assert info["status"] == "available"
+    assert info["error"] is None
 
 
 def test_health_reports_the_index_namespace(monkeypatch, client, service):
@@ -686,3 +708,149 @@ def test_refreshing_a_missing_index_is_not_an_error(client, service):
 
 def test_refreshing_an_index_that_is_there_reports_it(client, service):
     assert service.refresh_index("pages") is True
+
+
+# ── Credentials ──────────────────────────────────────────────────────────
+#
+# The production node runs with security on, the development one without.
+# The client is built with whatever the configuration names, and nothing
+# when it names nothing, which is what a node without security expects.
+
+
+def test_without_credentials_the_client_signs_in_as_nobody(service):
+    with patch.object(services, "_build_client") as builder:
+        service.available()
+    builder.assert_called_once_with("http://localhost:9200")
+    assert service.auth_mode == "none"
+
+
+def test_a_password_signs_in_as_the_elastic_user(monkeypatch, service):
+    monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "s3cret")
+    with patch.object(services, "_build_client") as builder:
+        service.available()
+    builder.assert_called_once_with(
+        "http://localhost:9200", basic_auth=("elastic", "s3cret")
+    )
+    assert service.auth_mode == "user elastic"
+
+
+def test_the_user_is_configurable(monkeypatch, service):
+    monkeypatch.setenv("ELASTICSEARCH_USERNAME", "uvlhub_app")
+    monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "s3cret")
+    assert service.auth == {"basic_auth": ("uvlhub_app", "s3cret")}
+
+
+def test_a_user_without_a_password_sends_nothing(monkeypatch, service):
+    monkeypatch.setenv("ELASTICSEARCH_USERNAME", "uvlhub_app")
+    assert service.auth == {}
+
+
+def test_an_api_key_wins_over_the_password(monkeypatch, service):
+    """A product pointed at a cluster it does not run still carries the
+    password of its own node."""
+    monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "s3cret")
+    monkeypatch.setenv("ELASTICSEARCH_API_KEY", "a2V5OnNlY3JldA==")
+    with patch.object(services, "_build_client") as builder:
+        service.available()
+    builder.assert_called_once_with("http://localhost:9200", api_key="a2V5OnNlY3JldA==")
+    assert service.auth_mode == "api key"
+
+
+def test_new_credentials_get_a_new_client(monkeypatch, service):
+    """The cache is per URL and credentials, so a changed password is not
+    answered by the client built with the old one."""
+    with patch.object(
+        services, "_build_client", side_effect=lambda *a, **k: MagicMock()
+    ) as builder:
+        monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "old")
+        first = service._client()
+        monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "new")
+        second = service._client()
+        assert service._client() is second
+    assert first is not second
+    assert builder.call_count == 2
+
+
+def test_the_credentials_come_from_the_app_config():
+    """config.py and the service agree on the keys, in an app context."""
+    app = Flask(__name__)
+    with patch.dict(
+        "os.environ",
+        {"ELASTICSEARCH_PASSWORD": "s3cret", "ELASTICSEARCH_USERNAME": "uvlhub_app"},
+    ):
+        config.inject_config(app)
+    assert app.config["ELASTICSEARCH_PASSWORD"] == "s3cret"
+
+    with app.app_context():
+        assert ElasticsearchService().auth == {"basic_auth": ("uvlhub_app", "s3cret")}
+
+
+def test_the_user_defaults_to_elastic_in_the_app_config():
+    app = Flask(__name__)
+    config.inject_config(app)
+    assert app.config["ELASTICSEARCH_USERNAME"] == "elastic"
+    assert app.config["ELASTICSEARCH_PASSWORD"] == ""
+    assert app.config["ELASTICSEARCH_API_KEY"] == ""
+
+
+def test_credentials_in_the_url_never_reach_a_message(monkeypatch, client, service):
+    monkeypatch.setenv("ELASTICSEARCH_URL", "http://elastic:s3cret@es.internal:9200")
+    client.search.side_effect = ESConnectionError("connection refused")
+
+    with pytest.raises(ElasticsearchUnavailable) as raised:
+        service.search("posts", {"query": {"match_all": {}}})
+
+    assert "s3cret" not in str(raised.value)
+    assert "http://es.internal:9200" in str(raised.value)
+    assert service.health()["url"] == "http://es.internal:9200"
+
+
+def test_refused_credentials_are_told_apart_from_an_absent_node(client, service):
+    """A ping says False for both. The status has to say which."""
+    client.info.side_effect = _unauthorized()
+
+    info = service.health()
+
+    assert info["available"] is False
+    assert info["status"] == "refused"
+    assert "security_exception" in info["error"]
+
+
+def test_an_absent_node_is_unreachable(client, service):
+    client.info.side_effect = ESConnectionError("connection refused")
+
+    info = service.health()
+
+    assert info["status"] == "unreachable"
+    assert info["available"] is False
+
+
+def test_a_refused_request_is_a_request_error(client, service):
+    client.search.side_effect = _unauthorized()
+    with pytest.raises(ElasticsearchRequestError):
+        service.search("posts", {"query": {"match_all": {}}})
+
+
+# ── feature:elasticsearch status ─────────────────────────────────────────
+
+
+def test_status_names_the_credentials_when_the_node_refuses(monkeypatch, client):
+    monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "wrong")
+    client.info.side_effect = _unauthorized()
+
+    result = CliRunner().invoke(commands.status)
+
+    assert result.exit_code == 1
+    assert "Auth:    user elastic" in result.output
+    assert "Status:  refused" in result.output
+    assert "ELASTICSEARCH_PASSWORD" in result.output
+    assert "wrong" not in result.output
+
+
+def test_status_of_an_available_node(client):
+    client.info.return_value = {"version": {"number": "8.18.4"}}
+
+    result = CliRunner().invoke(commands.status)
+
+    assert result.exit_code == 0
+    assert "Status:  available" in result.output

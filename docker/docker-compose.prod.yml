@@ -3,11 +3,21 @@ services:
   splent_feature_elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.18.4
     restart: always
+    # No ports: the app reaches the node by service name on the product's
+    # network, and nothing outside the host should reach it at all.
     environment:
       - discovery.type=single-node
-      # Security stays disabled because the node is only reachable inside
-      # splent_network (no host ports are published in production).
-      - xpack.security.enabled=false
+      # Security on, so even a container that lands on the network by
+      # mistake cannot read or rewrite the index. The node takes this as the
+      # password of its "elastic" superuser each time the container is
+      # created, and the app signs in with ELASTICSEARCH_USERNAME and the
+      # same password. The deployment refuses to start until it is set.
+      - xpack.security.enabled=true
+      - ELASTIC_PASSWORD=${ELASTICSEARCH_PASSWORD:?ELASTICSEARCH_PASSWORD is required, set it in .env}
+      # Plain HTTP between containers of one host. TLS would need
+      # certificates for a connection that never leaves the product's
+      # network, and a single node has no transport traffic to protect.
+      - xpack.security.http.ssl.enabled=false
       - xpack.security.transport.ssl.enabled=false
       # Heap size, tunable per deployment: the default suits a small node and
       # a host with more room to spare deserves more.
@@ -15,7 +25,9 @@ services:
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      # $$ leaves the variable to the container's shell, so the password is
+      # read from the container's environment and never written here.
+      test: ["CMD-SHELL", "curl -fs -u \"elastic:$${ELASTIC_PASSWORD}\" http://localhost:9200/_cluster/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 12

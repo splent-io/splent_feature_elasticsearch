@@ -5,6 +5,9 @@ services:
     restart: always
     environment:
       - discovery.type=single-node
+      # Without security in development, like the rest of the development
+      # stack, so ELASTICSEARCH_PASSWORD stays empty. docker-compose.prod.yml
+      # turns it on.
       - xpack.security.enabled=false
       - xpack.security.transport.ssl.enabled=false
       - ES_JAVA_OPTS=-Xms256m -Xmx512m

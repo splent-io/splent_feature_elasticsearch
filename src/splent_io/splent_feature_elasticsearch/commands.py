@@ -21,9 +21,10 @@ def status():
     info = service.health()
 
     click.echo(f"  URL:     {info['url']}")
+    click.echo(f"  Auth:    {info['auth']}")
     click.echo(f"  Enabled: {'yes' if info['enabled'] else 'no'}")
-    # The node is shared by every product in the workspace, so the prefix is
-    # the only thing telling one product's indices from another's.
+    # A node somebody else runs may hold other products' indices too, and the
+    # prefix is the only thing telling this product's apart.
     click.echo(f"  Indices: {info['index_prefix']}_*")
 
     if not info["enabled"]:
@@ -32,9 +33,16 @@ def status():
 
     if info["available"]:
         click.secho("  Status:  available", fg="green")
-    else:
-        click.secho("  Status:  unreachable", fg="red")
-        raise SystemExit(1)
+        return
+
+    click.secho(f"  Status:  {info['status']}", fg="red")
+    click.echo(f"  Reason:  {info['error']}")
+    if info["status"] == "refused":
+        click.echo(
+            "  A node with security on refuses a client without the right "
+            "credentials: check ELASTICSEARCH_PASSWORD or ELASTICSEARCH_API_KEY."
+        )
+    raise SystemExit(1)
 
 
 cli_commands = [status]

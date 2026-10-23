@@ -26,18 +26,19 @@ exclude = ["*.tests", "*.tests.*"]
 cli_version = "1.14.0"
 
 # ── Feature Contract (auto-generated) ────────────────────────────────────────
-# Do not edit manually — re-run `splent feature:contract --write` to refresh.
-# Preserved across refreshes: description, category, tags, env,
-# requires.features_manual (dependencies invisible to static analysis)
+# Run `splent feature:contract --write` to refresh it from the source.
+# A refresh keeps description, category, tags, env,
+# requires.features_manual (dependencies invisible to static analysis),
+# requires.features_optional (what the scan infers is added to it)
 # and provides.routes_manual (routes built from configuration at
 # registration time, which have no literal path to find in source).
 [tool.splent.contract]
-description = "Generic Elasticsearch infrastructure with an ElasticsearchService (index/search) that degrades gracefully"
+description = "Generic Elasticsearch infrastructure, secured in production, with an ElasticsearchService (index/search) that degrades gracefully"
 archetype = "service"
 
 [tool.splent.contract.provides]
 routes     = []
-blueprints = []
+blueprints = ["elasticsearch_bp"]
 models     = []
 commands   = ["status"]
 hooks      = []
@@ -46,9 +47,12 @@ signals    = []
 translations = ["es"]
 docker     = ["docker-compose.dev.yml", "docker-compose.prod.yml"]
 
+[tool.splent.contract.provides.commands_help]
+status = { usage = "", help = "Show the Elasticsearch connection status for the active product." }
+
 [tool.splent.contract.requires]
 features = []
-env_vars = ["ELASTICSEARCH_ENABLED", "ELASTICSEARCH_INDEX_PREFIX", "SPLENT_APP"]
+env_vars = ["ELASTICSEARCH_API_KEY", "ELASTICSEARCH_ENABLED", "ELASTICSEARCH_INDEX_PREFIX", "ELASTICSEARCH_PASSWORD", "ELASTICSEARCH_URL", "ELASTICSEARCH_USERNAME", "SPLENT_APP"]
 signals  = []
 
 [tool.splent.contract.extensible]
@@ -56,7 +60,7 @@ services  = ["ElasticsearchService"]
 templates = []
 models    = []
 hooks     = []
-routes    = false
+routes    = true
 
 [tool.splent.contract.docker]
 services   = ["splent_feature_elasticsearch"]
@@ -83,3 +87,8 @@ ELASTICSEARCH_ENABLED = true
 # same name. It matters whenever a product is pointed at a node it did not
 # start, because index names are a node-wide namespace.
 ELASTICSEARCH_INDEX_PREFIX = "__PRODUCT__"
+# Who the app signs in as on a node with security on, together with
+# ELASTICSEARCH_PASSWORD (a secret, so asked for in docker/.env.prod.example
+# rather than declared here). "elastic" is the user the production node
+# creates from that password.
+ELASTICSEARCH_USERNAME = "elastic"
