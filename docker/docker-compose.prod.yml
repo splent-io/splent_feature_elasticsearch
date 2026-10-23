@@ -25,9 +25,11 @@ services:
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
     healthcheck:
-      # $$ leaves the variable to the container's shell, so the password is
-      # read from the container's environment and never written here.
-      test: ["CMD-SHELL", "curl -fs -u \"elastic:$${ELASTIC_PASSWORD}\" http://localhost:9200/_cluster/health || exit 1"]
+      # curl reads the password from its own environment (--variable, curl
+      # 8.3 and later, which this image ships), so it is never on a command
+      # line, where any user of the host could read it while curl runs, and
+      # never written here either.
+      test: ["CMD-SHELL", "curl -fs --variable %ELASTIC_PASSWORD --expand-user 'elastic:{{ELASTIC_PASSWORD}}' http://localhost:9200/_cluster/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 12

@@ -32,7 +32,19 @@ the product's network, which is the only place it travels.
 The node reads the password each time its container is created, so changing
 it in `.env` and running `docker compose up -d` rotates it. That stops
 holding once someone sets the `elastic` password through the security API,
-which then wins over the variable.
+which then wins over the variable. The healthcheck signs in with the same
+password, which curl takes from its environment, so it never shows on a
+command line.
+
+Still open: the app signs in as `elastic`, the node's superuser, and the
+product's web container gets the whole `.env`, that password included. A
+leak from that container gives control of the whole node (security,
+snapshots, settings), not only of the product's `<prefix>_*` indices. The
+fix is a role limited to those indices and a user or API key of the app's
+own, with the `elastic` password left to the operator; the feature does not
+create them yet. A key made by hand goes in `ELASTICSEARCH_API_KEY`, and it
+needs the `monitor` cluster privilege besides the index ones, because
+`available()` and `status` ask the node who it is.
 
 The development node runs without security, like the rest of the development
 stack, and `ELASTICSEARCH_PASSWORD` stays empty there. The CI test job runs
