@@ -25,13 +25,6 @@ exclude = ["*.tests", "*.tests.*"]
 [tool.splent]
 cli_version = "1.14.0"
 
-# ── Feature Contract (auto-generated) ────────────────────────────────────────
-# Run `splent feature:contract --write` to refresh it from the source.
-# A refresh keeps description, category, tags, env,
-# requires.features_manual (dependencies invisible to static analysis),
-# requires.features_optional (what the scan infers is added to it)
-# and provides.routes_manual (routes built from configuration at
-# registration time, which have no literal path to find in source).
 [tool.splent.contract]
 description = "Generic Elasticsearch infrastructure, secured in production, with an ElasticsearchService (index, search, aliases) that degrades gracefully"
 archetype = "service"
@@ -73,10 +66,6 @@ healthcheck = true
 [tool.splent.contract.docker.depends_on]
 services = []
 
-# ── Configuration ─────────────────────────────────────────────────────────
-# ELASTICSEARCH_URL is not here on purpose: its value names the feature's
-# container, and a connection string that points at infrastructure lives in
-# docker/.env.example next to the compose files that define it.
 [tool.splent.config]
 # Kill switch. False makes every operation degrade immediately without ever
 # opening a connection, which is how a deployment runs without a search node.
