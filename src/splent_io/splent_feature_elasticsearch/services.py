@@ -265,7 +265,14 @@ class ElasticsearchService:
             )
         # Elasticsearch rejects an index name containing an uppercase letter,
         # and product names are free to carry one.
-        return value.lower()
+        value = value.lower()
+        # The tests run on the node of the product they test: their
+        # documents go to indices of their own, never to the ones a
+        # developer browses on that product.
+        if has_app_context() and current_app.config.get("TESTING"):
+            if not value.endswith("_test"):
+                value = f"{value}_test"
+        return value
 
     def index_name(self, name: str) -> str:
         """The real index name behind a caller's logical one.

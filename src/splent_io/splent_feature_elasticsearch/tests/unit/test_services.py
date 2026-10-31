@@ -173,6 +173,21 @@ def test_index_prefix_is_lowercased(monkeypatch, service):
     assert service.index_name("posts") == "innosoft_app_posts"
 
 
+def test_the_tests_of_a_product_write_to_indices_of_their_own(monkeypatch, service):
+    """A product's tests share its node: with TESTING their documents go to
+    <product>_test_*, never to the indices a developer browses."""
+    from flask import Flask
+
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "uvlhub_splent")
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    with app.app_context():
+        assert service.index_name("datasets") == "uvlhub_splent_test_datasets"
+    app.config["TESTING"] = False
+    with app.app_context():
+        assert service.index_name("datasets") == "uvlhub_splent_datasets"
+
+
 def test_index_name_applies_the_prefix(monkeypatch, service):
     monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "diversolab_app")
     assert service.index_name("courses") == "diversolab_app_courses"
