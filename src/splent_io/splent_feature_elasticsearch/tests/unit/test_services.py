@@ -645,6 +645,21 @@ def test_search_parses_legacy_integer_total(client, service):
     }
 
 
+def test_search_asks_several_indices_and_keeps_the_aggregations(client, service):
+    client.search.return_value = {
+        "hits": {"hits": [], "total": {"value": 0}},
+        "aggregations": {"tags": {"buckets": [{"key": "a", "doc_count": 2}]}},
+    }
+
+    result = service.search(["datasets", "files"], {"size": 0}, missing_ok=True)
+
+    client.search.assert_called_once_with(
+        index="splent_datasets,splent_files", body={"size": 0}, ignore_unavailable=True
+    )
+    assert result["aggregations"]["tags"]["buckets"][0]["doc_count"] == 2
+    assert service.index_key("splent_files") == "files"
+
+
 def test_search_raises_unavailable_on_connection_error(client, service):
     client.search.side_effect = ESConnectionError("connection refused")
 

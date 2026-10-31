@@ -589,23 +589,42 @@ class ElasticsearchService:
                 return 0
         return int(response.get("deleted") or 0)
 
-    def search(self, index: str, query_body: dict) -> dict:
-        """Run a raw query body against an index.
+    def search(self, index, query_body: dict, missing_ok: bool = False) -> dict:
+        """Run a raw query body against an index, or a list of them.
 
         Returns ``{"hits": [<raw hit dicts>], "total": <int>}`` so consumers
-        get both ``_source`` and metadata (``_id``, ``_score``) per hit. What
-        comes back is a list of candidates, not a list of things the reader is
-        allowed to see; deciding that is the owning feature's job.
+        get both ``_source`` and metadata (``_id``, ``_score``, ``_index``,
+        whose logical name ``index_key`` gives back) per hit, and
+        ``"aggregations"`` when the body asked for any. What comes back is a
+        list of candidates, not a list of things the reader is allowed to
+        see; deciding that is the owning feature's job.
+
+        ``missing_ok`` answers no hit for an index nobody has created yet,
+        instead of a request error, for a search that is asked before the
+        first document is indexed.
         """
+        names = index if isinstance(index, (list, tuple)) else [index]
+        target = ",".join(self.index_name(name) for name in names)
+        kwargs = {"ignore_unavailable": True} if missing_ok else {}
         client = self._client()
         with self._translated_errors():
-            response = client.search(index=self.index_name(index), body=query_body)
+            response = client.search(index=target, body=query_body, **kwargs)
 
         hits = response["hits"]["hits"]
         total = response["hits"]["total"]
         if isinstance(total, dict):  # ES >= 7 shape: {"value": n, "relation": "eq"}
             total = total.get("value", len(hits))
-        return {"hits": list(hits), "total": total}
+        answer = {"hits": list(hits), "total": total}
+        if response.get("aggregations"):
+            answer["aggregations"] = response["aggregations"]
+        return answer
+
+    def index_key(self, physical: str) -> str:
+        """The logical name behind a real index name (a hit's ``_index``),
+        the reverse of index_name."""
+        prefix = f"{self.index_prefix}_"
+        physical = str(physical)
+        return physical[len(prefix) :] if physical.startswith(prefix) else physical
 
     def delete_index(self, name: str) -> bool:
         """Delete an index. Returns False (without failing) if it is missing."""
