@@ -835,14 +835,35 @@ def test_new_credentials_get_a_new_client(monkeypatch, service):
     assert builder.call_count == 2
 
 
-def test_the_credentials_come_from_the_app_config():
-    """config.py and the service agree on the keys, in an app context."""
+def _resolved_app():
+    """An app with this feature's settings resolved as the boot does."""
+    import tomllib
+    from pathlib import Path
+
+    from splent_framework.params import runtime
+    from splent_framework.params.schema import read_pyproject
+
+    root = Path(__file__).resolve().parents[5]
+    declared = read_pyproject(
+        "splent_feature_elasticsearch",
+        tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")),
+    )
     app = Flask(__name__)
+    registry = runtime.ParamRegistry()
+    registry.add(declared)
+    app.extensions[runtime.PARAMS_KEY] = registry
+    config.inject_config(app)
+    runtime.resolve_feature(app, "splent_io.splent_feature_elasticsearch")
+    return app
+
+
+def test_the_credentials_come_from_the_app_config():
+    """The framework and the service agree on the keys, in an app context."""
     with patch.dict(
         "os.environ",
         {"ELASTICSEARCH_PASSWORD": "s3cret", "ELASTICSEARCH_USERNAME": "uvlhub_app"},
     ):
-        config.inject_config(app)
+        app = _resolved_app()
     assert app.config["ELASTICSEARCH_PASSWORD"] == "s3cret"
 
     with app.app_context():
@@ -850,11 +871,21 @@ def test_the_credentials_come_from_the_app_config():
 
 
 def test_the_user_defaults_to_elastic_in_the_app_config():
-    app = Flask(__name__)
-    config.inject_config(app)
+    app = _resolved_app()
+    assert app.config["ELASTICSEARCH_URL"] == "http://localhost:9200"
+    assert app.config["ELASTICSEARCH_ENABLED"] is True
     assert app.config["ELASTICSEARCH_USERNAME"] == "elastic"
     assert app.config["ELASTICSEARCH_PASSWORD"] == ""
     assert app.config["ELASTICSEARCH_API_KEY"] == ""
+
+
+def test_a_kill_switch_set_to_a_word_it_does_not_know_stops_the_start(monkeypatch):
+    """Before, anything but a yes turned search off without a word."""
+    from splent_framework.params.schema import ParamError
+
+    monkeypatch.setenv("ELASTICSEARCH_ENABLED", "maybe")
+    with pytest.raises(ParamError, match="ELASTICSEARCH_ENABLED"):
+        _resolved_app()
 
 
 def test_credentials_in_the_url_never_reach_a_message(monkeypatch, client, service):

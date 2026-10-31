@@ -11,6 +11,7 @@ license = "LGPL-3.0-or-later"
 license-files = ["COPYING", "COPYING.LESSER"]
 
 dependencies = [
+    "splent_framework>=1.30.0",
     "elasticsearch>=8,<9",
 ]
 
@@ -81,3 +82,11 @@ ELASTICSEARCH_INDEX_PREFIX = "__PRODUCT__"
 # rather than declared here). "elastic" is the user the production node
 # creates from that password.
 ELASTICSEARCH_USERNAME = "elastic"
+
+[tool.splent.config_schema]
+ELASTICSEARCH_URL = { type = "url", pattern = "https?://.+", default = "http://localhost:9200", bind = "deploy", help = "The search node. The feature's docker/.env points it at its own service." }
+ELASTICSEARCH_ENABLED = { type = "bool", bind = "deploy", help = "Kill switch. Off, every operation degrades at once without opening a connection." }
+ELASTICSEARCH_INDEX_PREFIX = { type = "str", bind = "deploy", help = "The namespace of this product's indices on the node. Empty or __PRODUCT__ is the running product's name." }
+ELASTICSEARCH_USERNAME = { type = "str", bind = "deploy", help = "Who the app signs in as on a node with security on, with ELASTICSEARCH_PASSWORD." }
+ELASTICSEARCH_PASSWORD = { type = "secret", default = "", help = "The password of ELASTICSEARCH_USERNAME. Empty on a node without security." }
+ELASTICSEARCH_API_KEY = { type = "secret", default = "", help = "An API key of a cluster this feature does not run. It wins over the user and the password." }
