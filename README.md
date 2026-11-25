@@ -63,7 +63,7 @@ turning security on almost always means the credentials:
   URL:     http://splent_feature_elasticsearch:9200
   Auth:    user elastic
   Enabled: yes
-  Indices: uvlhub_splent_*
+  Indices: my_product_*
   Status:  refused
   Reason:  Elasticsearch at http://splent_feature_elasticsearch:9200 rejected the request: AuthenticationException(401, ...)
 ```
@@ -82,8 +82,8 @@ the product name by `product:env --merge` and `product:build`. A feature keeps
 using its own short name and never has to know.
 
 ```python
-es.ensure_index("pages")          # creates innosoft_app_pages
-es.index_name("pages")            # "innosoft_app_pages"
+es.ensure_index("pages")          # creates acme_app_pages
+es.index_name("pages")            # "acme_app_pages"
 ```
 
 `splent feature:elasticsearch status` prints the namespace in use, which is the

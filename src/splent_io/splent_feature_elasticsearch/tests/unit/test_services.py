@@ -149,28 +149,28 @@ def test_index_prefix_defaults_when_unset(service):
 
 
 def test_index_prefix_from_environment(monkeypatch, service):
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
-    assert service.index_prefix == "innosoft_app"
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "acme_app")
+    assert service.index_prefix == "acme_app"
 
 
 def test_index_prefix_ignores_unresolved_product_placeholder(monkeypatch, service):
     """A .env no product ever merged falls back to the product, not to a
     name every misconfigured product would share."""
     monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "__PRODUCT__")
-    monkeypatch.setenv("SPLENT_APP", "egc_wiki")
-    assert service.index_prefix == "egc_wiki"
-    assert service.index_name("posts") == "egc_wiki_posts"
+    monkeypatch.setenv("SPLENT_APP", "wiki_app")
+    assert service.index_prefix == "wiki_app"
+    assert service.index_name("posts") == "wiki_app_posts"
 
 
 def test_index_prefix_ignores_empty_value(monkeypatch, service):
     monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "   ")
-    monkeypatch.setenv("SPLENT_APP", "egc_wiki")
-    assert service.index_prefix == "egc_wiki"
+    monkeypatch.setenv("SPLENT_APP", "wiki_app")
+    assert service.index_prefix == "wiki_app"
 
 
 def test_index_prefix_is_lowercased(monkeypatch, service):
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "InnoSoft_App")
-    assert service.index_name("posts") == "innosoft_app_posts"
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "Acme_App")
+    assert service.index_name("posts") == "acme_app_posts"
 
 
 def test_the_tests_of_a_product_write_to_indices_of_their_own(monkeypatch, service):
@@ -178,42 +178,42 @@ def test_the_tests_of_a_product_write_to_indices_of_their_own(monkeypatch, servi
     <product>_test_*, never to the indices a developer browses."""
     from flask import Flask
 
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "uvlhub_splent")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "my_product")
     app = Flask(__name__)
     app.config["TESTING"] = True
     with app.app_context():
-        assert service.index_name("datasets") == "uvlhub_splent_test_datasets"
+        assert service.index_name("datasets") == "my_product_test_datasets"
     app.config["TESTING"] = False
     with app.app_context():
-        assert service.index_name("datasets") == "uvlhub_splent_datasets"
+        assert service.index_name("datasets") == "my_product_datasets"
 
 
 def test_index_name_applies_the_prefix(monkeypatch, service):
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "diversolab_app")
-    assert service.index_name("courses") == "diversolab_app_courses"
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "other_app")
+    assert service.index_name("courses") == "other_app_courses"
 
 
 def test_index_name_applies_the_prefix_only_once(monkeypatch, service):
     """Round-tripping a real name back through the service must be a no-op."""
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "diversolab_app")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "other_app")
     real = service.index_name("courses")
     assert service.index_name(real) == real
 
 
 def test_two_products_do_not_share_an_index(monkeypatch):
     """The whole point: one node, one volume, two products, no overlap."""
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
-    innosoft = ElasticsearchService().index_name("pages")
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "diversolab_app")
-    diversolab = ElasticsearchService().index_name("pages")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "acme_app")
+    acme = ElasticsearchService().index_name("pages")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "other_app")
+    other = ElasticsearchService().index_name("pages")
 
-    assert innosoft == "innosoft_app_pages"
-    assert diversolab == "diversolab_app_pages"
-    assert innosoft != diversolab
+    assert acme == "acme_app_pages"
+    assert other == "other_app_pages"
+    assert acme != other
 
 
 def test_operations_use_the_prefixed_index(monkeypatch, client, service):
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "acme_app")
     client.indices.exists.return_value = False
     client.search.return_value = {"hits": {"hits": [], "total": 0}}
 
@@ -224,7 +224,7 @@ def test_operations_use_the_prefixed_index(monkeypatch, client, service):
     service.search("pages", {"query": {"match_all": {}}})
     service.delete_index("pages")
 
-    real = "innosoft_app_pages"
+    real = "acme_app_pages"
     client.indices.create.assert_called_once_with(index=real)
     client.index.assert_called_once_with(
         index=real, id="1", document={"title": "Hello"}
@@ -238,13 +238,13 @@ def test_operations_use_the_prefixed_index(monkeypatch, client, service):
 def test_operations_do_not_prefix_an_already_prefixed_name(
     monkeypatch, client, service
 ):
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "innosoft_app")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "acme_app")
     client.search.return_value = {"hits": {"hits": [], "total": 0}}
 
     service.search(service.index_name("pages"), {"query": {"match_all": {}}})
 
     client.search.assert_called_once_with(
-        index="innosoft_app_pages", body={"query": {"match_all": {}}}
+        index="acme_app_pages", body={"query": {"match_all": {}}}
     )
 
 
@@ -518,12 +518,12 @@ def test_bulk_index_builds_action_and_document_pairs(client, service):
 
 
 def test_bulk_index_uses_the_prefixed_index(monkeypatch, client, service):
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "egc_wiki")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "wiki_app")
     client.bulk.return_value = _bulk_response([_bulk_ok("a")])
 
     service.bulk_index("pages", [{"id": "a", "body": {}}])
 
-    assert client.bulk.call_args.kwargs["index"] == "egc_wiki_pages"
+    assert client.bulk.call_args.kwargs["index"] == "wiki_app_pages"
 
 
 def test_bulk_index_reports_partial_failure(client, service):
@@ -710,9 +710,9 @@ def test_health_reports_available(client, service):
 
 
 def test_health_reports_the_index_namespace(monkeypatch, client, service):
-    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "egc_wiki")
+    monkeypatch.setenv("ELASTICSEARCH_INDEX_PREFIX", "wiki_app")
     client.info.return_value = {"version": {"number": "8.18.4"}}
-    assert service.health()["index_prefix"] == "egc_wiki"
+    assert service.health()["index_prefix"] == "wiki_app"
 
 
 # ── Two products must never land in one namespace ────────────────────────
@@ -728,12 +728,12 @@ def test_health_reports_the_index_namespace(monkeypatch, client, service):
 
 def test_the_product_name_is_the_prefix_when_nothing_set_one(monkeypatch, client):
     monkeypatch.delenv("ELASTICSEARCH_INDEX_PREFIX", raising=False)
-    monkeypatch.setenv("SPLENT_APP", "egc_wiki")
+    monkeypatch.setenv("SPLENT_APP", "wiki_app")
 
     services.ElasticsearchService().index_document("pages", "1", {"title": "x"})
 
     client.index.assert_called_once_with(
-        index="egc_wiki_pages", id="1", document={"title": "x"}
+        index="wiki_app_pages", id="1", document={"title": "x"}
     )
 
 
@@ -799,13 +799,13 @@ def test_a_password_signs_in_as_the_elastic_user(monkeypatch, service):
 
 
 def test_the_user_is_configurable(monkeypatch, service):
-    monkeypatch.setenv("ELASTICSEARCH_USERNAME", "uvlhub_app")
+    monkeypatch.setenv("ELASTICSEARCH_USERNAME", "hub_app")
     monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "s3cret")
-    assert service.auth == {"basic_auth": ("uvlhub_app", "s3cret")}
+    assert service.auth == {"basic_auth": ("hub_app", "s3cret")}
 
 
 def test_a_user_without_a_password_sends_nothing(monkeypatch, service):
-    monkeypatch.setenv("ELASTICSEARCH_USERNAME", "uvlhub_app")
+    monkeypatch.setenv("ELASTICSEARCH_USERNAME", "hub_app")
     assert service.auth == {}
 
 
@@ -861,13 +861,13 @@ def test_the_credentials_come_from_the_app_config():
     """The framework and the service agree on the keys, in an app context."""
     with patch.dict(
         "os.environ",
-        {"ELASTICSEARCH_PASSWORD": "s3cret", "ELASTICSEARCH_USERNAME": "uvlhub_app"},
+        {"ELASTICSEARCH_PASSWORD": "s3cret", "ELASTICSEARCH_USERNAME": "hub_app"},
     ):
         app = _resolved_app()
     assert app.config["ELASTICSEARCH_PASSWORD"] == "s3cret"
 
     with app.app_context():
-        assert ElasticsearchService().auth == {"basic_auth": ("uvlhub_app", "s3cret")}
+        assert ElasticsearchService().auth == {"basic_auth": ("hub_app", "s3cret")}
 
 
 def test_the_user_defaults_to_elastic_in_the_app_config():

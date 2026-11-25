@@ -18,8 +18,8 @@ answer searches with each other's material. Each product runs a node of its
 own, but nothing stops a product from being pointed at a node somebody else
 runs. Every index name given to this service is therefore prefixed with
 ELASTICSEARCH_INDEX_PREFIX, which the product's .env resolves to the product
-name, so "pages" becomes "innosoft_app_pages" over here and
-"diversolab_app_pages" over there. Callers keep passing their own short
+name, so "pages" becomes "acme_app_pages" over here and
+"other_app_pages" over there. Callers keep passing their own short
 names; ``index_name()`` tells them the real one when they need to see it.
 
 Changing a mapping
