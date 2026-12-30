@@ -1,0 +1,83 @@
+# splent-generated sha256 a6ac94ad4083de4d50be476496ac4449eeadd5ed15278e8938f5acb4a7036942
+# Written by splent (feature:create, feature:sync-template --ci), which
+# writes it again while it stays as written, which the line above records.
+# Once edited, only feature:sync-template --ci changes it.
+#
+# Every push to main and every pull request runs the tests of the feature on
+# its own: an app with the framework, the feature and the newest releases of
+# what it requires. No product is needed.
+name: SPLENT feature
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: [README.md]
+  pull_request:
+    paths-ignore: [README.md]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: mariadb:11.4.13@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620
+        env:
+          MARIADB_ROOT_PASSWORD: feature_root_password
+          MARIADB_DATABASE: feature_db_test
+          MARIADB_USER: feature_user
+          MARIADB_PASSWORD: feature_password
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      splent_feature_elasticsearch:
+        image: elasticsearch:8.18.4
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: "-Xms256m -Xmx512m"
+          xpack.security.transport.ssl.enabled: "false"
+        options: >-
+          --health-cmd "curl -fs http://localhost:9200/_cluster/health"
+          --health-interval 10s --health-timeout 5s --health-retries 30
+    env:
+      WORKING_DIR: ${{ github.workspace }}
+      SPLENT_FORGE_HOST: git.splent.io
+      # What the feature requires is public, so it is cloned anonymously.
+      SPLENT_FORGE_TOKEN: ""
+      GITHUB_TOKEN: ""
+      SPLENT_CLONE_TRANSPORT: https
+      SPLENT_ENV: dev
+      SPLENT_CONTAINER: product
+      MARIADB_HOSTNAME: db
+      MARIADB_DATABASE: feature_db
+      MARIADB_TEST_DATABASE: feature_db_test
+      MARIADB_USER: feature_user
+      MARIADB_PASSWORD: feature_password
+      MARIADB_ROOT_PASSWORD: feature_root_password
+    steps:
+      # By its own name, whatever the repository is called.
+      - uses: actions/checkout@v4
+        with:
+          path: splent_feature_elasticsearch
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install SPLENT
+        run: |
+          pip install --quiet uv
+          overrides="$(mktemp)"
+          printf '%s\n' 'python-sat>=1.8.dev19' > "$overrides"
+          uv pip install --system --quiet --upgrade --overrides "$overrides" "splent_cli[uvl]" "splent_framework[dev]" "ruff==0.11.8"
+
+      - name: Lint
+        run: splent lint --target features
+
+      - name: Test
+        run: splent feature:test splent_feature_elasticsearch --neutral
